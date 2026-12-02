@@ -25,6 +25,8 @@ import * as path from 'path';
 import semver from 'semver';
 import { autoUpdaterService } from '../services/autoUpdaterService';
 import { consumeInstallerLastFailure } from '../services/installerLastFailure';
+import { formatNetworkErrorMessage, resilientFetch } from '../services/resilientFetch';
+import { CDN_BACKUP_UPDATE_BASE_URL, CDN_UPDATE_BASE_URL } from '../services/updateFeed';
 
 /** Lazily loads i18n to avoid pulling in initStorage chain at module load time */
 let _i18nCache: Promise<typeof import('../services/i18n')> | null = null;
@@ -58,9 +60,11 @@ const DEFAULT_REPO = 'hellojyh0506-eng/AionUi';
 const DEFAULT_USER_AGENT = 'AionUi';
 const ALLOWED_ASSET_EXTS = new Set(['.exe', '.msi', '.dmg', '.zip', '.deb', '.rpm']);
 const CDN_HOST = 'ethantoken.top';
-const CDN_BASE_URL = `https://${CDN_HOST}/downloads/releases`;
+const CDN_BASE_URL = CDN_UPDATE_BASE_URL;
+const CDN_BACKUP_BASE_URL = CDN_BACKUP_UPDATE_BASE_URL;
 const ALLOWED_DOWNLOAD_HOSTS = new Set<string>([
   CDN_HOST,
+  'cf.ethantoken.top',
   'api.ethantoken.top',
   'api.2005716.xyz',
   'github.com',
@@ -68,7 +72,16 @@ const ALLOWED_DOWNLOAD_HOSTS = new Set<string>([
   'github-releases.githubusercontent.com',
   'release-assets.githubusercontent.com',
 ]);
+const DIRECT_PREFERRED_HOSTS = new Set<string>([CDN_HOST, 'api.ethantoken.top', 'api.2005716.xyz']);
 const MAX_REDIRECTS = 8;
+
+const isDirectPreferredUrl = (rawUrl: string): boolean => {
+  try {
+    return DIRECT_PREFERRED_HOSTS.has(new URL(rawUrl).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+};
 
 const isAllowedAssetName = (name: string) => {
   const ext = path.extname(name);
@@ -285,13 +298,17 @@ const fetchWithAllowlistedRedirects = async (rawUrl: string, signal: AbortSignal
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
     await assertAllowedUrl(current);
 
-    const res = await fetch(current, {
-      signal,
-      redirect: 'manual',
-      headers: {
-        'User-Agent': DEFAULT_USER_AGENT,
+    const res = await resilientFetch(
+      current,
+      {
+        signal,
+        redirect: 'manual',
+        headers: {
+          'User-Agent': DEFAULT_USER_AGENT,
+        },
       },
-    });
+      { preferDirect: isDirectPreferredUrl(current) }
+    );
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get('location');
@@ -311,18 +328,17 @@ const fetchWithAllowlistedRedirects = async (rawUrl: string, signal: AbortSignal
 const fetchGitHubReleases = async (repo: string, timeoutMs = 30000): Promise<GitHubReleaseApi[]> => {
   const url = `https://api.github.com/repos/${repo}/releases`;
 
-  // 添加超时控制，防止网络问题导致无限等待 / Add timeout to prevent infinite wait on network issues
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
   try {
-    const res = await fetch(url, {
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': DEFAULT_USER_AGENT,
+    const res = await resilientFetch(
+      url,
+      {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': DEFAULT_USER_AGENT,
+        },
       },
-      signal: controller.signal,
-    });
+      { preferDirect: false, timeoutMs }
+    );
 
     if (!res.ok) {
       throw new Error((await getI18n()).t('update.errors.githubApiFailed', { status: res.status }));
@@ -337,52 +353,61 @@ const fetchGitHubReleases = async (repo: string, timeoutMs = 30000): Promise<Git
     if (err instanceof Error && err.name === 'AbortError') {
       throw new Error((await getI18n()).t('update.errors.githubApiTimeout'), { cause: err });
     }
+    if (err instanceof Error) {
+      throw new Error(formatNetworkErrorMessage(err), { cause: err });
+    }
     throw err;
-  } finally {
-    clearTimeout(timeoutId);
   }
 };
 
-const CDN_MANIFEST_TIMEOUT_MS = 15000;
+const CDN_MANIFEST_TIMEOUT_MS = 12000;
 const GITHUB_NOTES_TIMEOUT_MS = 10000;
 
 /**
  * Fetch and parse the authoritative CDN channel manifest for the current
- * platform/arch. Any failure here fails the manual check — the CDN is the
- * single source of truth for "is there an update".
+ * platform/arch. Tries direct primary CDN first (bypassing broken VPN proxies),
+ * then falls back to the Cloudflare mirror before surfacing an error.
  */
 const fetchCdnManifest = async (): Promise<CdnLatestManifest> => {
-  const url = `${CDN_BASE_URL}/${resolveCdnChannelFile()}`;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), CDN_MANIFEST_TIMEOUT_MS);
+  const channelFile = resolveCdnChannelFile();
+  const baseCandidates = [CDN_BASE_URL, CDN_BACKUP_BASE_URL];
+  let lastError: unknown;
 
-  log.info('[manual-update] Checking CDN manifest:', url);
-  try {
-    const res = await fetch(url, {
-      headers: { 'User-Agent': DEFAULT_USER_AGENT },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      throw new Error((await getI18n()).t('update.errors.cdnManifestFailed', { status: res.status }));
+  for (const base of baseCandidates) {
+    const url = `${base}/${channelFile}`;
+    log.info('[manual-update] Checking CDN manifest:', url);
+    try {
+      const res = await resilientFetch(
+        url,
+        { headers: { 'User-Agent': DEFAULT_USER_AGENT } },
+        { preferDirect: isDirectPreferredUrl(url), timeoutMs: CDN_MANIFEST_TIMEOUT_MS }
+      );
+      if (!res.ok) {
+        throw new Error((await getI18n()).t('update.errors.cdnManifestFailed', { status: res.status }));
+      }
+      const manifest = parseCdnManifest(await res.text());
+      if (!manifest) {
+        throw new Error((await getI18n()).t('update.errors.cdnManifestInvalid'));
+      }
+      log.info('[manual-update] CDN manifest resolved:', {
+        url,
+        version: manifest.version,
+        files: manifest.files.length,
+      });
+      return manifest;
+    } catch (err: unknown) {
+      lastError = err;
+      log.warn('[manual-update] CDN manifest attempt failed:', {
+        url,
+        error: formatNetworkErrorMessage(err),
+      });
     }
-    const manifest = parseCdnManifest(await res.text());
-    if (!manifest) {
-      throw new Error((await getI18n()).t('update.errors.cdnManifestInvalid'));
-    }
-    log.info('[manual-update] CDN manifest resolved:', {
-      url,
-      version: manifest.version,
-      files: manifest.files.length,
-    });
-    return manifest;
-  } catch (err: unknown) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error((await getI18n()).t('update.errors.cdnManifestTimeout'), { cause: err });
-    }
-    throw err;
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  if (lastError instanceof Error && lastError.name === 'AbortError') {
+    throw new Error((await getI18n()).t('update.errors.cdnManifestTimeout'), { cause: lastError });
+  }
+  throw lastError instanceof Error ? new Error(formatNetworkErrorMessage(lastError), { cause: lastError }) : lastError;
 };
 
 type ReleaseNotesEnrichment = { body?: string; htmlUrl?: string; name?: string; publishedAt?: string };
@@ -562,7 +587,7 @@ const attemptDownload = async (
 
     return { ok: true, isAbort: false, message: '', receivedBytes, totalBytes };
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = formatNetworkErrorMessage(err);
     const isAbort = abortController.signal.aborted || message.toLowerCase().includes('aborted');
 
     try {
@@ -584,6 +609,17 @@ const attemptDownload = async (
   }
 };
 
+const buildDownloadCandidateUrls = (url: string, fallbackUrl?: string): string[] => {
+  const list: string[] = [url];
+  if (url.startsWith(`${CDN_BASE_URL}/`)) {
+    list.push(`${CDN_BACKUP_BASE_URL}/${url.slice(CDN_BASE_URL.length + 1)}`);
+  }
+  if (fallbackUrl && !list.includes(fallbackUrl)) {
+    list.push(fallbackUrl);
+  }
+  return Array.from(new Set(list));
+};
+
 const startDownloadInBackground = async (
   downloadId: string,
   url: string,
@@ -592,21 +628,28 @@ const startDownloadInBackground = async (
   fallbackUrl?: string
 ) => {
   const runWithFallback = async (): Promise<DownloadAttempt> => {
-    const primary = await attemptDownload(downloadId, url, file_path, abortController);
-    if (primary.ok) return primary;
-    if (primary.isAbort) return primary;
-    if (!fallbackUrl || fallbackUrl === url) return primary;
+    const candidates = buildDownloadCandidateUrls(url, fallbackUrl);
+    let lastAttempt: DownloadAttempt | null = null;
 
-    try {
-      await assertAllowedUrl(fallbackUrl);
-    } catch (err) {
-      // Fallback URL itself is invalid — keep the primary failure result.
-      log.warn('[update-download] Fallback URL rejected by allowlist:', err);
-      return primary;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidateUrl = candidates[i];
+      if (i > 0) {
+        try {
+          await assertAllowedUrl(candidateUrl);
+        } catch (err) {
+          log.warn('[update-download] Candidate URL rejected by allowlist:', { candidateUrl, err });
+          continue;
+        }
+        log.warn(`[update-download] Download attempt ${i} failed (${lastAttempt?.message || 'unknown'}). Retrying with next mirror: ${candidateUrl}`);
+      }
+      const attempt = await attemptDownload(downloadId, candidateUrl, file_path, abortController);
+      if (attempt.ok || attempt.isAbort) {
+        return attempt;
+      }
+      lastAttempt = attempt;
     }
 
-    log.warn(`[update-download] Primary download failed (${primary.message}). Retrying with fallback URL.`);
-    return attemptDownload(downloadId, fallbackUrl, file_path, abortController);
+    return lastAttempt ?? { ok: false, isAbort: false, message: 'No download URL succeeded', receivedBytes: 0 };
   };
 
   const finalResult = await runWithFallback();

@@ -20,6 +20,18 @@ import {
 } from '@/common/utils/thinkingGatewayUrl';
 
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_ERROR_PROBE_BYTES = 64 * 1024;
+
+const REASONING_ERROR_RE =
+  /reasoning[_ ]?effort|does not support reasoning|unsupported.*effort|invalid.*effort|thinking.*not supported|enable_thinking/i;
+
+const KNOWN_EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+export interface LearnedModelPolicy {
+  disallowNone?: boolean;
+  allowedEfforts?: string[];
+  stripReasoningParams?: boolean;
+}
 
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   'host',
@@ -65,6 +77,156 @@ export function normalizeModelKey(modelName?: string | null): string {
 }
 
 /**
+ * Returns false for models that mandate reasoning and reject `reasoning_effort: "none"` / `"off"`
+ * (such as GPT-6/5.2+/o-series/Codex, Gemini 3+/4, DeepSeek V4 Pro/R1, Grok 4, Claude 5).
+ */
+export function modelSupportsNoneEffort(modelName?: string | null): boolean {
+  const modelKey = normalizeModelKey(modelName);
+  if (!modelKey) return true;
+  if (/^(?:gpt-6|gpt-5(?:\.[2-9])?(?:$|[-.])|o1|o3|o4-mini|.*codex)/.test(modelKey)) {
+    return false;
+  }
+  if (/^gemini-(?:4|3(?:\.\d+)?)(?:$|[-.])/.test(modelKey)) {
+    return false;
+  }
+  if (/deepseek-(?:v4-pro|r1|reasoner)/.test(modelKey)) {
+    return false;
+  }
+  if (/^grok-(?:4|3-mini)/.test(modelKey)) {
+    return false;
+  }
+  if (/claude-(?:opus-4-[78]|sonnet-5|fable-5)/.test(modelKey)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Parses allowed effort tiers from upstream 400 error messages like:
+ * `gpt-6.2-sol does not support reasoning effort "none"; use low, medium, high, xhigh or max`
+ */
+export function parseAllowedEffortsFromError(errorText: string): string[] {
+  const clauseMatch = /(?:use|allowed|supported|valid|one of)[^.;\n]*/i.exec(errorText);
+  const searchArea = clauseMatch ? clauseMatch[0].toLowerCase() : errorText.toLowerCase();
+  const found: string[] = [];
+  for (const tier of KNOWN_EFFORT_ORDER) {
+    const tokenRe = new RegExp(`\\b${tier}\\b`);
+    if (tokenRe.test(searchArea)) {
+      found.push(tier);
+    }
+  }
+  return found;
+}
+
+function pickMinimumAllowedEffort(allowed: string[]): string {
+  for (const candidate of KNOWN_EFFORT_ORDER) {
+    if (allowed.includes(candidate)) {
+      return candidate;
+    }
+  }
+  return allowed[0] || 'low';
+}
+
+function stripAllThinkingFields(body: Record<string, unknown>): { modified: boolean; body: Record<string, unknown> } {
+  let modified = false;
+  const next: Record<string, unknown> = { ...body };
+  for (const field of ['reasoning_effort', 'reasoning', 'thinking', 'enable_thinking'] as const) {
+    if (field in next) {
+      delete next[field];
+      modified = true;
+    }
+  }
+  if (isPlainObject(next.output_config) && 'effort' in next.output_config) {
+    const cleaned = { ...next.output_config };
+    delete cleaned.effort;
+    next.output_config = cleaned;
+    modified = true;
+  }
+  return { modified, body: next };
+}
+
+/**
+ * Sanitizes outgoing reasoning/thinking fields unconditionally (even when the UI slider
+ * is unset or disabled) so internal client requests like Autocompact (`reasoning_effort: "none"`)
+ * never trigger HTTP 400 on reasoning-mandatory models.
+ */
+export function sanitizeThinkingRequestBody(
+  body: Record<string, unknown>,
+  requestPath: string,
+  learnedPolicy?: LearnedModelPolicy
+): { modified: boolean; body: Record<string, unknown> } {
+  if (typeof body.model !== 'string' || !body.model.trim()) {
+    return { modified: false, body };
+  }
+
+  if (learnedPolicy?.stripReasoningParams) {
+    return stripAllThinkingFields(body);
+  }
+
+  const modelKey = normalizeModelKey(body.model);
+  const supportsNone = learnedPolicy?.disallowNone ? false : modelSupportsNoneEffort(modelKey);
+  const allowedEfforts = learnedPolicy?.allowedEfforts;
+  const pathLower = requestPath.toLowerCase();
+  let modified = false;
+  const next: Record<string, unknown> = { ...body };
+
+  if (typeof next.reasoning_effort === 'string') {
+    const rawVal = next.reasoning_effort.trim().toLowerCase();
+    let replacement: string | null = null;
+    if (allowedEfforts && allowedEfforts.length > 0) {
+      if (!allowedEfforts.includes(rawVal)) {
+        replacement = pickMinimumAllowedEffort(allowedEfforts);
+      }
+    } else if ((rawVal === 'none' || rawVal === 'off') && !supportsNone) {
+      replacement = 'low';
+    } else if (modelKey.startsWith('grok-')) {
+      if (rawVal === 'none' || rawVal === 'off' || rawVal === 'minimal' || rawVal === 'medium') {
+        replacement = 'low';
+      } else if (rawVal === 'xhigh' || rawVal === 'max') {
+        replacement = 'high';
+      }
+    }
+    if (replacement && replacement !== next.reasoning_effort) {
+      next.reasoning_effort = replacement;
+      modified = true;
+    }
+  }
+
+  if (isPlainObject(next.reasoning) && typeof next.reasoning.effort === 'string') {
+    const rawVal = next.reasoning.effort.trim().toLowerCase();
+    let replacement: string | null = null;
+    if (allowedEfforts && allowedEfforts.length > 0) {
+      if (!allowedEfforts.includes(rawVal)) {
+        replacement = pickMinimumAllowedEffort(allowedEfforts);
+      }
+    } else if ((rawVal === 'none' || rawVal === 'off') && !supportsNone) {
+      replacement = 'low';
+    }
+    if (replacement && replacement !== next.reasoning.effort) {
+      next.reasoning = { ...next.reasoning, effort: replacement };
+      modified = true;
+    }
+  }
+
+  if (
+    (pathLower.includes('/messages') || 'anthropic_version' in next) &&
+    !supportsNone &&
+    isPlainObject(next.thinking) &&
+    next.thinking.type === 'disabled' &&
+    /claude-(?:opus-4-[78]|sonnet-5|fable-5)/.test(modelKey)
+  ) {
+    next.thinking = { type: 'adaptive' };
+    next.output_config = {
+      ...(isPlainObject(next.output_config) ? next.output_config : {}),
+      effort: 'low',
+    };
+    modified = true;
+  }
+
+  return { modified, body: next };
+}
+
+/**
  * Applies protocol-native reasoning/thinking parameters to an outgoing LLM JSON request payload
  * without ever modifying user prompt messages.
  */
@@ -82,15 +244,24 @@ export function applyThinkingEffortToRequestBody(
   const tier = rawTier === 'med' ? 'medium' : rawTier;
   const modelKey = normalizeModelKey(body.model);
   const pathLower = requestPath.toLowerCase();
+  const supportsNone = modelSupportsNoneEffort(modelKey);
 
   // 1. Anthropic Messages (/v1/messages)
   if (pathLower.includes('/messages') || 'anthropic_version' in next) {
     if (tier === 'off' || tier === 'none') {
-      next.thinking = { type: 'disabled' };
-      if (isPlainObject(next.output_config)) {
-        const cleaned = { ...next.output_config };
-        delete cleaned.effort;
-        next.output_config = cleaned;
+      if (!supportsNone && /claude-(?:opus-4-[78]|sonnet-5|fable-5)/.test(modelKey)) {
+        next.thinking = { type: 'adaptive' };
+        next.output_config = {
+          ...(isPlainObject(next.output_config) ? next.output_config : {}),
+          effort: 'low',
+        };
+      } else {
+        next.thinking = { type: 'disabled' };
+        if (isPlainObject(next.output_config)) {
+          const cleaned = { ...next.output_config };
+          delete cleaned.effort;
+          next.output_config = cleaned;
+        }
       }
       return { modified: true, body: next };
     }
@@ -119,7 +290,9 @@ export function applyThinkingEffortToRequestBody(
   if (pathLower.includes('/responses') || ('input' in next && !('messages' in next))) {
     const mapped =
       tier === 'off' || tier === 'none'
-        ? 'none'
+        ? supportsNone
+          ? 'none'
+          : 'low'
         : tier === 'max'
           ? 'xhigh'
           : tier === 'minimal' || tier === 'low' || tier === 'medium' || tier === 'high' || tier === 'xhigh'
@@ -138,7 +311,15 @@ export function applyThinkingEffortToRequestBody(
   // 3. OpenAI Chat Completions (/v1/chat/completions or generic chat endpoints)
   if (pathLower.includes('/chat/completions') || 'messages' in next) {
     if (tier === 'off' || tier === 'none') {
-      if (/deepseek|claude|glm|minimax/.test(modelKey)) {
+      if (!supportsNone) {
+        if (isPlainObject(next.thinking) && next.thinking.type === 'disabled') {
+          delete next.thinking;
+        }
+        if (next.enable_thinking === false) {
+          delete next.enable_thinking;
+        }
+        next.reasoning_effort = 'low';
+      } else if (/deepseek|claude|glm|minimax/.test(modelKey)) {
         // Live probes (2026-11-27): `thinking: { type: 'disabled' }` ALONE is unreliable —
         // New-API/ethantoken.top and local workbuddy gateways still stream reasoning on
         // some routes. The ONLY combination measured to yield reasoning_len=0 on BOTH
@@ -207,27 +388,105 @@ function mergeNoProxyHosts(current: string | undefined, hosts: string[]): string
   return parts.join(',');
 }
 
+import { createProxyAwareFetch, formatNetworkErrorMessage } from './resilientFetch';
+
 function isLoopbackHost(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
   return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1' || normalized === '[::1]';
 }
 
-async function resolveDefaultFetch(targetUrl: string): Promise<typeof fetch> {
-  if (process.versions.electron) {
-    try {
-      const parsed = new URL(targetUrl);
-      const host = parsed.hostname.toLowerCase();
-      if (!isLoopbackHost(host) && !host.endsWith('ethantoken.top')) {
-        const electron = await import('electron');
-        if (electron?.net?.fetch) {
-          return electron.net.fetch as unknown as typeof fetch;
-        }
-      }
-    } catch {
-      // fall through to Node global fetch
+function resolveDefaultFetch(targetUrl: string): typeof fetch {
+  try {
+    const parsed = new URL(targetUrl);
+    const host = parsed.hostname.toLowerCase();
+    const preferDirect = isLoopbackHost(host) || host.endsWith('ethantoken.top') || host === 'api.2005716.xyz';
+    return createProxyAwareFetch(preferDirect);
+  } catch {
+    return createProxyAwareFetch(false);
+  }
+}
+
+function hasThinkingFields(body: Record<string, unknown>): boolean {
+  return (
+    'reasoning_effort' in body ||
+    'reasoning' in body ||
+    'thinking' in body ||
+    'enable_thinking' in body ||
+    (isPlainObject(body.output_config) && 'effort' in body.output_config)
+  );
+}
+
+function derivePolicyFromReasoningError(
+  errorText: string,
+  sentJson: Record<string, unknown>,
+  requestPath: string
+): { policy: LearnedModelPolicy; retryBody: Record<string, unknown> } | null {
+  if (!REASONING_ERROR_RE.test(errorText)) {
+    return null;
+  }
+
+  const allowed = parseAllowedEffortsFromError(errorText);
+  const policy: LearnedModelPolicy =
+    allowed.length > 0 ? { disallowNone: true, allowedEfforts: allowed } : { stripReasoningParams: true };
+
+  const sanitized = sanitizeThinkingRequestBody(sentJson, requestPath, policy);
+  if (sanitized.modified) {
+    return { policy, retryBody: sanitized.body };
+  }
+
+  const stripped = stripAllThinkingFields(sentJson);
+  if (stripped.modified) {
+    return { policy: { stripReasoningParams: true }, retryBody: stripped.body };
+  }
+
+  return null;
+}
+
+async function writeChunkWithBackpressure(res: http.ServerResponse, chunk: Uint8Array): Promise<boolean> {
+  if (res.destroyed || res.writableEnded) return false;
+  const ok = res.write(Buffer.from(chunk));
+  if (ok) return true;
+  await new Promise<void>((resolve) => {
+    const cleanup = () => {
+      res.off('drain', onDone);
+      res.off('close', onDone);
+      res.off('error', onDone);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve();
+    };
+    res.once('drain', onDone);
+    res.once('close', onDone);
+    res.once('error', onDone);
+  });
+  return !res.destroyed && !res.writableEnded;
+}
+
+async function readStreamHeadForProbe(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes: number
+): Promise<{ chunks: Uint8Array[]; text: string; exceeded: boolean }> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let exceeded = false;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    chunks.push(value);
+    total += value.byteLength;
+    if (total > maxBytes) {
+      exceeded = true;
+      break;
     }
   }
-  return fetch;
+  const combined = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  return {
+    chunks,
+    text: combined.toString('utf-8'),
+    exceeded,
+  };
 }
 
 async function resolveDefaultStoragePath(): Promise<string | null> {
@@ -252,6 +511,7 @@ export class ThinkingEffortGateway {
   private storagePathOverride?: string;
   private upstreamFetchOverride?: typeof fetch;
   private storageLoaded = false;
+  private readonly learnedModelPolicies = new Map<string, LearnedModelPolicy>();
 
   constructor(options: ThinkingEffortGatewayOptions = {}) {
     this.storagePathOverride = options.storagePath;
@@ -514,10 +774,11 @@ export class ThinkingEffortGateway {
 
     let outgoingBody: BodyInit | undefined = rawBody && rawBody.length > 0 ? new Uint8Array(rawBody) : undefined;
     const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    let sentJson: Record<string, unknown> | null = null;
+    let sentModelKey = '';
 
     if (
       method === 'POST' &&
-      this.enabled &&
       rawBody &&
       rawBody.length > 0 &&
       (contentType.includes('json') || rawBody.subarray(0, 32).toString('utf-8').trimStart().startsWith('{'))
@@ -525,12 +786,34 @@ export class ThinkingEffortGateway {
       try {
         const parsedJson = JSON.parse(rawBody.toString('utf-8')) as unknown;
         if (isPlainObject(parsedJson)) {
-          const effort = this.resolveEffortForModel(
-            typeof parsedJson.model === 'string' ? parsedJson.model : undefined
+          sentModelKey = typeof parsedJson.model === 'string' ? normalizeModelKey(parsedJson.model) : '';
+          let workingBody = parsedJson;
+          let modified = false;
+
+          if (this.enabled) {
+            const effort = this.resolveEffortForModel(
+              typeof parsedJson.model === 'string' ? parsedJson.model : undefined
+            );
+            const applied = applyThinkingEffortToRequestBody(workingBody, effort, parsedPath.restPath);
+            if (applied.modified) {
+              workingBody = applied.body;
+              modified = true;
+            }
+          }
+
+          const sanitized = sanitizeThinkingRequestBody(
+            workingBody,
+            parsedPath.restPath,
+            sentModelKey ? this.learnedModelPolicies.get(sentModelKey) : undefined
           );
-          const result = applyThinkingEffortToRequestBody(parsedJson, effort, parsedPath.restPath);
-          if (result.modified) {
-            outgoingBody = JSON.stringify(result.body);
+          if (sanitized.modified) {
+            workingBody = sanitized.body;
+            modified = true;
+          }
+
+          sentJson = workingBody;
+          if (modified) {
+            outgoingBody = JSON.stringify(workingBody);
           }
         }
       } catch {
@@ -555,13 +838,39 @@ export class ThinkingEffortGateway {
     res.on('close', onClientClose);
 
     try {
-      const fetchImpl = this.upstreamFetchOverride ?? (await resolveDefaultFetch(targetUrl));
-      const upstreamResp = await fetchImpl(targetUrl, {
+      const fetchImpl = this.upstreamFetchOverride ?? resolveDefaultFetch(targetUrl);
+      let upstreamResp = await fetchImpl(targetUrl, {
         method,
         headers: forwardHeaders,
         body: outgoingBody,
         signal: controller.signal,
       });
+      let bufferedHeadChunks: Uint8Array[] | null = null;
+      let headReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      let headExceeded = false;
+
+      if (upstreamResp.status === 400 && upstreamResp.body && sentJson && sentModelKey && hasThinkingFields(sentJson)) {
+        const probeReader = upstreamResp.body.getReader();
+        const probe = await readStreamHeadForProbe(probeReader, MAX_ERROR_PROBE_BYTES);
+        const derived = !probe.exceeded
+          ? derivePolicyFromReasoningError(probe.text, sentJson, parsedPath.restPath)
+          : null;
+
+        if (derived) {
+          probeReader.releaseLock();
+          this.learnedModelPolicies.set(sentModelKey, derived.policy);
+          upstreamResp = await fetchImpl(targetUrl, {
+            method,
+            headers: forwardHeaders,
+            body: JSON.stringify(derived.retryBody),
+            signal: controller.signal,
+          });
+        } else {
+          bufferedHeadChunks = probe.chunks;
+          headReader = probeReader;
+          headExceeded = probe.exceeded;
+        }
+      }
 
       const outHeaders: Record<string, string | string[]> = {};
       upstreamResp.headers.forEach((val, key) => {
@@ -573,24 +882,42 @@ export class ThinkingEffortGateway {
       res.writeHead(upstreamResp.status, outHeaders);
       res.flushHeaders?.();
 
-      if (!upstreamResp.body) {
-        res.end();
-        return;
-      }
-
-      const reader = upstreamResp.body.getReader();
-      const pumpStream = async (): Promise<void> => {
-        const { done, value } = await reader.read();
-        if (done) return;
-        if (value && value.byteLength > 0 && !res.destroyed) {
-          res.write(Buffer.from(value));
+      if (bufferedHeadChunks) {
+        try {
+          for (const chunk of bufferedHeadChunks) {
+            if (!(await writeChunkWithBackpressure(res, chunk))) {
+              return;
+            }
+          }
+          if (headExceeded && headReader) {
+            while (true) {
+              const { done, value } = await headReader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                if (!(await writeChunkWithBackpressure(res, value))) {
+                  break;
+                }
+              }
+            }
+          }
+        } finally {
+          headReader?.releaseLock();
         }
-        return pumpStream();
-      };
-      try {
-        await pumpStream();
-      } finally {
-        reader.releaseLock();
+      } else if (upstreamResp.body) {
+        const reader = upstreamResp.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              if (!(await writeChunkWithBackpressure(res, value))) {
+                break;
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
       }
 
       if (!res.writableEnded) {
@@ -598,7 +925,7 @@ export class ThinkingEffortGateway {
       }
     } catch (err) {
       if (!res.headersSent && !res.writableEnded) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = formatNetworkErrorMessage(err);
         res.writeHead(502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message, type: 'thinking_gateway_error' } }));
       } else if (!res.writableEnded) {

@@ -8,6 +8,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as yauzl from 'yauzl';
 import type { IMcpServer, IMcpServerTransport } from '@/common/config/storage';
 import { getDataPath } from '@process/utils/utils';
 import { CURATED_MCP_CATALOG, CURATED_SKILL_CATALOG } from './marketplaceCatalog';
@@ -30,9 +31,25 @@ import type {
 } from './types';
 
 const REMOTE_TIMEOUT_MS = 8000;
+const ZIPBALL_TIMEOUT_MS = 30000;
 const MAX_SKILL_BYTES = 512 * 1024;
+const SKILL_PACKAGE_VERSION = 2;
+const MAX_SKILL_PACKAGE_FILES = 300;
+const MAX_SKILL_SINGLE_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_SKILL_PACKAGE_TOTAL_BYTES = 25 * 1024 * 1024;
+const MAX_SKILL_ZIP_BYTES = 50 * 1024 * 1024;
 const CACHE_TTL_MS = 6 * 3600 * 1000;
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const NOISE_PACKAGE_SEGMENTS = new Set([
+  '.git',
+  '.github',
+  'node_modules',
+  '.DS_Store',
+  'Thumbs.db',
+  '.vscode',
+  '.idea',
+  '__MACOSX',
+]);
 
 interface McpRegistryPackage {
   registryType?: string;
@@ -105,6 +122,11 @@ export interface InstalledSkillTracking {
   repo: string;
   skillId: string;
   rawPath?: string;
+  branch?: string;
+  skillDir?: string;
+  fileCount?: number;
+  packageVersion?: number;
+  treeSha?: string;
   sha256: string;
   installedAt: number;
 }
@@ -888,16 +910,135 @@ export function parseGitHubSkillSpecifier(inputRepo: string, inputSkillId?: stri
   return { repo: `${owner}/${repoName}`, skillId };
 }
 
-export async function downloadSkillMarkdownFromGitHub(
-  req: InstallSkillRequest,
-  fetchImpl: typeof fetch = fetch
-): Promise<{ skillName: string; markdown: string; repo: string; skillId: string; rawPath?: string; sha256: string }> {
-  const { repo, skillId } = parseGitHubSkillSpecifier(req.repo, req.skillId);
-  const safeName = sanitizeSkillDirName(req.customName || skillId);
+export interface SkillPackageFile {
+  relativePath: string;
+  content: Buffer;
+  executable?: boolean;
+}
 
+export interface DownloadedSkillPackage {
+  skillName: string;
+  markdown: string;
+  repo: string;
+  skillId: string;
+  branch: string;
+  rawPath: string;
+  skillDir: string;
+  files: SkillPackageFile[];
+  sha256: string;
+  treeSha?: string;
+  partialFallback?: boolean;
+}
+
+function isSafeRelativePackagePath(relPath: string): boolean {
+  if (!relPath || relPath.startsWith('/') || relPath.includes('\\') || relPath.includes('\0')) {
+    return false;
+  }
+  const segments = relPath.split('/');
+  if (segments.some((s) => !s || s === '.' || s === '..')) {
+    return false;
+  }
+  return true;
+}
+
+function shouldSkipPackagePath(relPath: string): boolean {
+  const segments = relPath.split('/');
+  return segments.some((seg) => NOISE_PACKAGE_SEGMENTS.has(seg));
+}
+
+function isExecutableContentOrPath(relPath: string, content: Buffer): boolean {
+  if (relPath.startsWith('bin/') || relPath.endsWith('.sh')) {
+    return true;
+  }
+  return content.length >= 2 && content[0] === 0x23 && content[1] === 0x21; // #!
+}
+
+function computePackageSha256(files: SkillPackageFile[]): string {
+  const hash = crypto.createHash('sha256');
+  const sorted = [...files].toSorted((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+  for (const f of sorted) {
+    hash.update(f.relativePath, 'utf-8');
+    hash.update('\0');
+    hash.update(String(f.content.length));
+    hash.update('\0');
+    hash.update(f.content);
+  }
+  return hash.digest('hex');
+}
+
+function encodeRepoPathSegments(repoRelPath: string): string {
+  return repoRelPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+async function fetchTextWithTimeout(
+  url: string,
+  timeoutMs: number,
+  fetchImpl: typeof fetch
+): Promise<string | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetchImpl(url, { signal: controller.signal });
+      if (!resp.ok) return null;
+      const text = await resp.text();
+      if (!text.trim() || Buffer.byteLength(text, 'utf-8') > MAX_SKILL_BYTES) return null;
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBufferWithTimeout(
+  url: string,
+  timeoutMs: number,
+  maxBytes: number,
+  fetchImpl: typeof fetch
+): Promise<Buffer | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetchImpl(url, {
+        headers: { 'User-Agent': 'EthanToken-Desktop' },
+        signal: controller.signal,
+      });
+      if (!resp.ok) return null;
+      const lenHeader = resp.headers.get('content-length');
+      if (lenHeader) {
+        const declared = Number(lenHeader);
+        if (Number.isFinite(declared) && declared > maxBytes) {
+          return null;
+        }
+      }
+      const arr = await resp.arrayBuffer();
+      if (arr.byteLength > maxBytes) {
+        return null;
+      }
+      return Buffer.from(arr);
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function locateSkillMarkdownOnGitHub(
+  repo: string,
+  skillId: string,
+  rawPath: string | undefined,
+  fetchImpl: typeof fetch
+): Promise<{ branch: string; relPath: string; skillDir: string; rawText: string } | null> {
   const candidatePaths: string[] = [];
-  if (req.rawPath?.trim()) {
-    const cleanRaw = req.rawPath.trim().replace(/^\/+/, '');
+  if (rawPath?.trim()) {
+    const cleanRaw = rawPath.trim().replace(/^\/+/, '');
     if (cleanRaw.includes('..')) throw new Error('非法的技能文件路径');
     candidatePaths.push(cleanRaw);
   }
@@ -910,51 +1051,467 @@ export async function downloadSkillMarkdownFromGitHub(
   );
   const uniquePaths = Array.from(new Set(candidatePaths));
 
-  const candidateUrls: Array<{ url: string; relPath: string }> = [];
-  for (const branch of ['main', 'master']) {
-    for (const relPath of uniquePaths) {
-      candidateUrls.push({
-        url: `https://raw.githubusercontent.com/${repo}/${branch}/${relPath}`,
-        relPath,
-      });
+  const tryBranches = async (branches: string[]) => {
+    const probes: Array<{ branch: string; relPath: string; url: string }> = [];
+    for (const branch of branches) {
+      for (const relPath of uniquePaths) {
+        probes.push({
+          branch,
+          relPath,
+          url: `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${encodeRepoPathSegments(relPath)}`,
+        });
+      }
+    }
+    const results = await Promise.all(
+      probes.map(async (p) => {
+        const text = await fetchTextWithTimeout(p.url, REMOTE_TIMEOUT_MS, fetchImpl);
+        return text ? { branch: p.branch, relPath: p.relPath, rawText: text } : null;
+      })
+    );
+    return results.find((r): r is { branch: string; relPath: string; rawText: string } => r !== null) || null;
+  };
+
+  let hit = await tryBranches(['main', 'master']);
+  if (!hit) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REMOTE_TIMEOUT_MS);
+      try {
+        const repoResp = await fetchImpl(`https://api.github.com/repos/${repo}`, {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'EthanToken-Desktop' },
+          signal: controller.signal,
+        });
+        if (repoResp.ok) {
+          const json = (await repoResp.json()) as { default_branch?: string };
+          const defaultBranch = json.default_branch?.trim();
+          if (defaultBranch && defaultBranch !== 'main' && defaultBranch !== 'master') {
+            hit = await tryBranches([defaultBranch]);
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // ignore default branch lookup failure
     }
   }
 
-  const attempts = await Promise.all(
-    candidateUrls.map(async ({ url, relPath }) => {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), REMOTE_TIMEOUT_MS);
-        try {
-          const resp = await fetchImpl(url, { signal: controller.signal });
-          if (!resp.ok) return null;
-          const text = await resp.text();
-          if (!text.trim() || Buffer.byteLength(text, 'utf-8') > MAX_SKILL_BYTES) return null;
-          return { text, relPath };
-        } finally {
-          clearTimeout(timer);
+  if (!hit) return null;
+  const slashIdx = hit.relPath.lastIndexOf('/');
+  const skillDir = slashIdx >= 0 ? hit.relPath.slice(0, slashIdx) : '';
+  return { ...hit, skillDir };
+}
+
+interface GitTreeEntry {
+  path?: string;
+  mode?: string;
+  type?: string;
+  size?: number;
+}
+
+async function fetchSkillFilesViaGitTree(
+  repo: string,
+  branch: string,
+  skillDir: string,
+  rawSkillRelPath: string,
+  normalizedMarkdown: string,
+  fetchImpl: typeof fetch
+): Promise<{ files: SkillPackageFile[]; treeSha?: string } | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REMOTE_TIMEOUT_MS);
+    let treeJson: { sha?: string; truncated?: boolean; tree?: GitTreeEntry[] } | null = null;
+    try {
+      const resp = await fetchImpl(
+        `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+        {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'EthanToken-Desktop' },
+          signal: controller.signal,
         }
-      } catch {
+      );
+      if (!resp.ok) return null;
+      treeJson = (await resp.json()) as { sha?: string; truncated?: boolean; tree?: GitTreeEntry[] };
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!treeJson || treeJson.truncated || !Array.isArray(treeJson.tree)) {
+      return null;
+    }
+
+    const dirPrefix = skillDir ? `${skillDir}/` : '';
+    const targets: Array<{ repoPath: string; relativePath: string; mode?: string; size?: number }> = [];
+    let totalBytes = Buffer.byteLength(normalizedMarkdown, 'utf-8');
+
+    for (const entry of treeJson.tree) {
+      if (entry.type !== 'blob' || typeof entry.path !== 'string') continue;
+      if (dirPrefix && !entry.path.startsWith(dirPrefix)) continue;
+      const rel = dirPrefix ? entry.path.slice(dirPrefix.length) : entry.path;
+      if (!isSafeRelativePackagePath(rel) || shouldSkipPackagePath(rel)) continue;
+      if (entry.path === rawSkillRelPath || rel === 'SKILL.md') continue;
+      if (typeof entry.size === 'number' && entry.size > MAX_SKILL_SINGLE_FILE_BYTES) {
         return null;
       }
-    })
-  );
+      totalBytes += typeof entry.size === 'number' ? entry.size : 0;
+      if (targets.length + 1 > MAX_SKILL_PACKAGE_FILES || totalBytes > MAX_SKILL_PACKAGE_TOTAL_BYTES) {
+        return null;
+      }
+      targets.push({ repoPath: entry.path, relativePath: rel, mode: entry.mode, size: entry.size });
+    }
 
-  const matched = attempts.find((entry): entry is { text: string; relPath: string } => entry !== null);
-  if (matched) {
-    const markdown = normalizeSkillMarkdownContent(matched.text, safeName);
+    const files: SkillPackageFile[] = [{ relativePath: 'SKILL.md', content: Buffer.from(normalizedMarkdown, 'utf-8') }];
+    let runningBytes = Buffer.byteLength(normalizedMarkdown, 'utf-8');
+    let failed = false;
+
+    const concurrency = 6;
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
+      while (cursor < targets.length && !failed) {
+        const idx = cursor;
+        cursor += 1;
+        const target = targets[idx];
+        const url = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${encodeRepoPathSegments(target.repoPath)}`;
+        const buf = await fetchBufferWithTimeout(url, REMOTE_TIMEOUT_MS, MAX_SKILL_SINGLE_FILE_BYTES, fetchImpl);
+        if (!buf) {
+          failed = true;
+          return;
+        }
+        runningBytes += buf.length;
+        if (runningBytes > MAX_SKILL_PACKAGE_TOTAL_BYTES) {
+          failed = true;
+          return;
+        }
+        files.push({
+          relativePath: target.relativePath,
+          content: buf,
+          executable: target.mode === '100755' || isExecutableContentOrPath(target.relativePath, buf),
+        });
+      }
+    });
+    await Promise.all(workers);
+
+    if (failed) return null;
+    return { files, treeSha: treeJson.sha };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchSkillFilesViaZipball(
+  repo: string,
+  branch: string,
+  skillDir: string,
+  normalizedMarkdown: string,
+  fetchImpl: typeof fetch
+): Promise<{ files: SkillPackageFile[] } | null> {
+  const zipBuf = await fetchBufferWithTimeout(
+    `https://codeload.github.com/${repo}/zip/refs/heads/${encodeURIComponent(branch)}`,
+    ZIPBALL_TIMEOUT_MS,
+    MAX_SKILL_ZIP_BYTES,
+    fetchImpl
+  );
+  if (!zipBuf) return null;
+
+  return await new Promise<{ files: SkillPackageFile[] } | null>((resolve) => {
+    yauzl.fromBuffer(zipBuf, { lazyEntries: true }, (openErr, zipfile) => {
+      if (openErr || !zipfile) {
+        resolve(null);
+        return;
+      }
+
+      const files: SkillPackageFile[] = [
+        { relativePath: 'SKILL.md', content: Buffer.from(normalizedMarkdown, 'utf-8') },
+      ];
+      let totalBytes = Buffer.byteLength(normalizedMarkdown, 'utf-8');
+      let finished = false;
+      const done = (result: { files: SkillPackageFile[] } | null) => {
+        if (finished) return;
+        finished = true;
+        try {
+          zipfile.close();
+        } catch {
+          // ignore close errors
+        }
+        resolve(result);
+      };
+
+      zipfile.on('error', () => done(null));
+      zipfile.on('end', () => done({ files }));
+
+      zipfile.on('entry', (entry: yauzl.Entry) => {
+        if (finished) return;
+        const rawName = entry.fileName.replace(/\\/g, '/');
+        if (rawName.endsWith('/')) {
+          zipfile.readEntry();
+          return;
+        }
+
+        // Skip symlinks (POSIX mode 0120000) to avoid path escape
+        const unixMode = (entry.externalFileAttributes >>> 16) & 0o170000;
+        if (unixMode === 0o120000) {
+          zipfile.readEntry();
+          return;
+        }
+
+        const firstSlash = rawName.indexOf('/');
+        if (firstSlash < 0) {
+          zipfile.readEntry();
+          return;
+        }
+        const insideRepoPath = rawName.slice(firstSlash + 1);
+        const dirPrefix = skillDir ? `${skillDir}/` : '';
+        if (dirPrefix && !insideRepoPath.startsWith(dirPrefix)) {
+          zipfile.readEntry();
+          return;
+        }
+        const rel = dirPrefix ? insideRepoPath.slice(dirPrefix.length) : insideRepoPath;
+        if (!isSafeRelativePackagePath(rel) || shouldSkipPackagePath(rel) || rel === 'SKILL.md') {
+          zipfile.readEntry();
+          return;
+        }
+        if (entry.uncompressedSize > MAX_SKILL_SINGLE_FILE_BYTES) {
+          done(null);
+          return;
+        }
+        if (files.length >= MAX_SKILL_PACKAGE_FILES || totalBytes + entry.uncompressedSize > MAX_SKILL_PACKAGE_TOTAL_BYTES) {
+          done(null);
+          return;
+        }
+
+        zipfile.openReadStream(entry, (streamErr, readStream) => {
+          if (streamErr || !readStream) {
+            done(null);
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let entryBytes = 0;
+          readStream.on('data', (chunk: Buffer) => {
+            entryBytes += chunk.length;
+            if (entryBytes > MAX_SKILL_SINGLE_FILE_BYTES || totalBytes + entryBytes > MAX_SKILL_PACKAGE_TOTAL_BYTES) {
+              readStream.destroy();
+              done(null);
+              return;
+            }
+            chunks.push(chunk);
+          });
+          readStream.on('error', () => done(null));
+          readStream.on('end', () => {
+            if (finished) return;
+            const buf = Buffer.concat(chunks);
+            totalBytes += buf.length;
+            const execPerm = ((entry.externalFileAttributes >>> 16) & 0o111) !== 0;
+            files.push({
+              relativePath: rel,
+              content: buf,
+              executable: execPerm || isExecutableContentOrPath(rel, buf),
+            });
+            zipfile.readEntry();
+          });
+        });
+      });
+
+      zipfile.readEntry();
+    });
+  });
+}
+
+export async function downloadSkillPackageFromGitHub(
+  req: InstallSkillRequest,
+  fetchImpl: typeof fetch = fetch
+): Promise<DownloadedSkillPackage> {
+  const { repo, skillId } = parseGitHubSkillSpecifier(req.repo, req.skillId);
+  const safeName = sanitizeSkillDirName(req.customName || skillId);
+
+  const located = await locateSkillMarkdownOnGitHub(repo, skillId, req.rawPath, fetchImpl);
+  if (!located) {
+    throw new Error(`未能在 ${repo} 仓库找到 ${skillId}/SKILL.md，请检查仓库或技能名是否正确`);
+  }
+
+  const markdown = normalizeSkillMarkdownContent(located.rawText, safeName);
+
+  // Strategy A: Git Trees API + raw.githubusercontent.com concurrent download
+  const treeResult = await fetchSkillFilesViaGitTree(
+    repo,
+    located.branch,
+    located.skillDir,
+    located.relPath,
+    markdown,
+    fetchImpl
+  );
+  if (treeResult) {
+    return {
+      skillName: safeName,
+      markdown,
+      repo,
+      skillId,
+      branch: located.branch,
+      rawPath: located.relPath,
+      skillDir: located.skillDir,
+      files: treeResult.files,
+      sha256: computePackageSha256(treeResult.files),
+      treeSha: treeResult.treeSha,
+    };
+  }
+
+  // Strategy B: Zero-API-rate-limit zipball via codeload.github.com + yauzl
+  const zipResult = await fetchSkillFilesViaZipball(
+    repo,
+    located.branch,
+    located.skillDir,
+    markdown,
+    fetchImpl
+  );
+  if (zipResult) {
+    return {
+      skillName: safeName,
+      markdown,
+      repo,
+      skillId,
+      branch: located.branch,
+      rawPath: located.relPath,
+      skillDir: located.skillDir,
+      files: zipResult.files,
+      sha256: computePackageSha256(zipResult.files),
+    };
+  }
+
+  // Strategy C: Degraded single SKILL.md fallback when full repo tree/zipball is unreachable
+  const fallbackFiles: SkillPackageFile[] = [{ relativePath: 'SKILL.md', content: Buffer.from(markdown, 'utf-8') }];
+  return {
+    skillName: safeName,
+    markdown,
+    repo,
+    skillId,
+    branch: located.branch,
+    rawPath: located.relPath,
+    skillDir: located.skillDir,
+    files: fallbackFiles,
+    sha256: computePackageSha256(fallbackFiles),
+    partialFallback: true,
+  };
+}
+
+export async function downloadSkillMarkdownFromGitHub(
+  req: InstallSkillRequest,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ skillName: string; markdown: string; repo: string; skillId: string; rawPath?: string; sha256: string }> {
+  const { repo, skillId } = parseGitHubSkillSpecifier(req.repo, req.skillId);
+  const safeName = sanitizeSkillDirName(req.customName || skillId);
+  const located = await locateSkillMarkdownOnGitHub(repo, skillId, req.rawPath, fetchImpl);
+  if (located) {
+    const markdown = normalizeSkillMarkdownContent(located.rawText, safeName);
     const sha256 = crypto.createHash('sha256').update(markdown, 'utf-8').digest('hex');
     return {
       skillName: safeName,
       markdown,
       repo,
       skillId,
-      rawPath: matched.relPath,
+      rawPath: located.relPath,
       sha256,
     };
   }
 
   throw new Error(`未能在 ${repo} 仓库找到 ${skillId}/SKILL.md，请检查仓库或技能名是否正确`);
+}
+
+function writeSkillPackageFilesToDir(targetDir: string, files: SkillPackageFile[]): void {
+  const resolvedRoot = path.resolve(targetDir);
+  fs.mkdirSync(resolvedRoot, { recursive: true });
+  for (const file of files) {
+    if (!isSafeRelativePackagePath(file.relativePath)) {
+      throw new Error(`非法的技能相对路径: ${file.relativePath}`);
+    }
+    const destPath = path.resolve(resolvedRoot, ...file.relativePath.split('/'));
+    if (destPath !== resolvedRoot && !destPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+      throw new Error(`技能文件路径越界: ${file.relativePath}`);
+    }
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.writeFileSync(destPath, file.content);
+    if (file.executable && process.platform !== 'win32') {
+      try {
+        fs.chmodSync(destPath, 0o755);
+      } catch {
+        // ignore chmod failures on filesystems without POSIX permissions
+      }
+    }
+  }
+}
+
+export async function importSkillPackageToBackend(
+  pkg: Pick<DownloadedSkillPackage, 'skillName' | 'markdown' | 'files' | 'repo' | 'skillId' | 'rawPath' | 'branch' | 'skillDir' | 'sha256' | 'treeSha' | 'partialFallback'>,
+  backendImportSkill: (skillPath: string) => Promise<{
+    skill_name?: string;
+    skill_names?: string[];
+    failed?: Array<{ source_name: string; code: string }>;
+  }>,
+  getUserSkillsDir: () => Promise<string | undefined>,
+  overrideDataDir?: string
+): Promise<InstallSkillResult> {
+  const safeName = sanitizeSkillDirName(pkg.skillName);
+  const files = pkg.files.length > 0 ? pkg.files : [{ relativePath: 'SKILL.md', content: Buffer.from(pkg.markdown, 'utf-8') }];
+  const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'ethantoken-skill-'));
+  const stagingDir = path.join(tmpParent, safeName);
+
+  try {
+    writeSkillPackageFilesToDir(stagingDir, files);
+
+    let finalName = safeName;
+    let backendSucceeded = false;
+    try {
+      const res = await backendImportSkill(stagingDir);
+      if (res?.failed && res.failed.length > 0) {
+        const firstErr = res.failed[0];
+        return {
+          success: false,
+          skillName: safeName,
+          error: `${firstErr.source_name}: ${firstErr.code}`,
+        };
+      }
+      finalName = sanitizeSkillDirName(res?.skill_name || res?.skill_names?.[0] || safeName);
+      backendSucceeded = true;
+    } catch {
+      backendSucceeded = false;
+    }
+
+    const userSkillsDir = await getUserSkillsDir().catch((): undefined => undefined);
+    if (!backendSucceeded && !userSkillsDir) {
+      return { success: false, skillName: safeName, error: '无法获取本地 Skills 目录' };
+    }
+
+    // Ensure companion directories/files (bin/, schemas/, examples/, etc.) are always synced cleanly
+    // into userSkillsDir even if backendImportSkill only registered SKILL.md or threw.
+    if (userSkillsDir) {
+      const targetDir = path.join(userSkillsDir, finalName);
+      writeSkillPackageFilesToDir(targetDir, files);
+    }
+
+    if (pkg.repo) {
+      const ledger = readInstalledPluginLedger(overrideDataDir);
+      ledger.skills[finalName] = {
+        name: finalName,
+        repo: pkg.repo,
+        skillId: pkg.skillId,
+        rawPath: pkg.rawPath,
+        branch: pkg.branch,
+        skillDir: pkg.skillDir,
+        fileCount: files.length,
+        packageVersion: pkg.partialFallback ? 1 : SKILL_PACKAGE_VERSION,
+        treeSha: pkg.treeSha,
+        sha256: pkg.sha256 || computePackageSha256(files),
+        installedAt: Date.now(),
+      };
+      writeInstalledPluginLedger(ledger, overrideDataDir);
+    }
+
+    return {
+      success: true,
+      skillName: finalName,
+      fileCount: files.length,
+      ...(pkg.partialFallback ? { partialFallback: true } : {}),
+    };
+  } finally {
+    fs.rmSync(tmpParent, { recursive: true, force: true });
+  }
 }
 
 export async function importSkillMarkdownToBackend(
@@ -968,55 +1525,24 @@ export async function importSkillMarkdownToBackend(
   getUserSkillsDir: () => Promise<string | undefined>,
   tracking?: { repo: string; skillId: string; rawPath?: string; sha256?: string; overrideDataDir?: string }
 ): Promise<InstallSkillResult> {
-  const safeName = sanitizeSkillDirName(skillName);
-  const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'ethantoken-skill-'));
-  const skillDir = path.join(tmpParent, safeName);
-  try {
-    fs.mkdirSync(skillDir, { recursive: true });
-    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), markdown, 'utf-8');
-
-    let finalName = safeName;
-    try {
-      const res = await backendImportSkill(skillDir);
-      if (res?.failed && res.failed.length > 0) {
-        const firstErr = res.failed[0];
-        return {
-          success: false,
-          skillName: safeName,
-          error: `${firstErr.source_name}: ${firstErr.code}`,
-        };
-      }
-      finalName = res?.skill_name || res?.skill_names?.[0] || safeName;
-    } catch {
-      const userSkillsDir = await getUserSkillsDir();
-      if (!userSkillsDir) {
-        return { success: false, skillName: safeName, error: '无法获取本地 Skills 目录' };
-      }
-      const targetDir = path.join(userSkillsDir, safeName);
-      fs.mkdirSync(targetDir, { recursive: true });
-      fs.writeFileSync(path.join(targetDir, 'SKILL.md'), markdown, 'utf-8');
-    }
-
-    if (tracking?.repo) {
-      const ledger = readInstalledPluginLedger(tracking.overrideDataDir);
-      ledger.skills[finalName] = {
-        name: finalName,
-        repo: tracking.repo,
-        skillId: tracking.skillId,
-        rawPath: tracking.rawPath,
-        sha256: tracking.sha256 || crypto.createHash('sha256').update(markdown, 'utf-8').digest('hex'),
-        installedAt: Date.now(),
-      };
-      writeInstalledPluginLedger(ledger, tracking.overrideDataDir);
-    }
-
-    return {
-      success: true,
-      skillName: finalName,
-    };
-  } finally {
-    fs.rmSync(tmpParent, { recursive: true, force: true });
-  }
+  const contentBuf = Buffer.from(markdown, 'utf-8');
+  return importSkillPackageToBackend(
+    {
+      skillName,
+      markdown,
+      repo: tracking?.repo || '',
+      skillId: tracking?.skillId || skillName,
+      branch: 'main',
+      rawPath: tracking?.rawPath || 'SKILL.md',
+      skillDir: '',
+      files: [{ relativePath: 'SKILL.md', content: contentBuf }],
+      sha256: tracking?.sha256 || crypto.createHash('sha256').update(markdown, 'utf-8').digest('hex'),
+      partialFallback: true,
+    },
+    backendImportSkill,
+    getUserSkillsDir,
+    tracking?.overrideDataDir
+  );
 }
 
 export async function installMcpItemToBackend(
@@ -1070,8 +1596,9 @@ export async function checkMarketplaceUpdates(
 
   const skillChecks = await Promise.all(
     trackedSkills.map(async (tracked) => {
+      const isLegacySingleFile = !tracked.packageVersion || tracked.packageVersion < SKILL_PACKAGE_VERSION;
       try {
-        const latest = await downloadSkillMarkdownFromGitHub(
+        const latest = await downloadSkillPackageFromGitHub(
           {
             repo: tracked.repo,
             skillId: tracked.skillId,
@@ -1080,13 +1607,13 @@ export async function checkMarketplaceUpdates(
           },
           fetchImpl
         );
-        if (latest.sha256 !== tracked.sha256) {
+        if (latest.sha256 !== tracked.sha256 || (isLegacySingleFile && !latest.partialFallback)) {
           return {
             kind: 'skill' as const,
             id: `curated:${tracked.name}`,
             name: tracked.name,
-            currentVersion: tracked.sha256.slice(0, 7),
-            latestVersion: latest.sha256.slice(0, 7),
+            currentVersion: isLegacySingleFile ? '单文件版' : tracked.sha256.slice(0, 7),
+            latestVersion: isLegacySingleFile ? `完整技能包(${latest.files.length}文件)` : latest.sha256.slice(0, 7),
             repo: tracked.repo,
             skillId: tracked.skillId,
             rawPath: latest.rawPath || tracked.rawPath,
@@ -1094,6 +1621,18 @@ export async function checkMarketplaceUpdates(
         }
         return null;
       } catch {
+        if (isLegacySingleFile) {
+          return {
+            kind: 'skill' as const,
+            id: `curated:${tracked.name}`,
+            name: tracked.name,
+            currentVersion: '单文件版',
+            latestVersion: '完整技能包',
+            repo: tracked.repo,
+            skillId: tracked.skillId,
+            rawPath: tracked.rawPath,
+          };
+        }
         return null;
       }
     })
@@ -1181,7 +1720,7 @@ export async function updateAllMarketplacePlugins(options: {
   const results = await Promise.all(
     skillUpdates.map(async (u) => {
       try {
-        const downloaded = await downloadSkillMarkdownFromGitHub(
+        const downloaded = await downloadSkillPackageFromGitHub(
           {
             repo: u.repo!,
             skillId: u.skillId || u.name,
@@ -1190,18 +1729,11 @@ export async function updateAllMarketplacePlugins(options: {
           },
           fetchImpl
         );
-        const imported = await importSkillMarkdownToBackend(
-          downloaded.skillName,
-          downloaded.markdown,
+        const imported = await importSkillPackageToBackend(
+          downloaded,
           options.backendImportSkill,
           options.getUserSkillsDir,
-          {
-            repo: downloaded.repo,
-            skillId: downloaded.skillId,
-            rawPath: downloaded.rawPath,
-            sha256: downloaded.sha256,
-            overrideDataDir: options.overrideDataDir,
-          }
+          options.overrideDataDir
         );
         if (!imported.success) {
           return { ok: false as const, name: u.name, reason: imported.error || '更新失败' };

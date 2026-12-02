@@ -198,6 +198,8 @@ export interface InstallSkillRequest {
 export interface InstallSkillResult {
   success: boolean;
   skillName: string;
+  fileCount?: number;
+  partialFallback?: boolean;
   error?: string;
 }
 

@@ -20,8 +20,10 @@ import {
   applyMcpConfigFields,
   checkMarketplaceUpdates,
   downloadSkillMarkdownFromGitHub,
+  downloadSkillPackageFromGitHub,
   getPluginDetails,
   importSkillMarkdownToBackend,
+  importSkillPackageToBackend,
   installMcpItemToBackend,
   parseGitHubSkillSpecifier,
   searchMcpMarketplace,
@@ -480,5 +482,190 @@ describe('globalMemory', () => {
     );
     expect(offlineCurated.resolvedFrom).toBe('curated');
     expect(offlineCurated.usageGuide).toBeTruthy();
+  });
+
+  it('downloads full skill directory (bin/, schemas/, examples/) via Git Tree and syncs to userSkillsDir', async () => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aionui-skill-pkg-data-'));
+    const skillsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aionui-skill-pkg-dir-'));
+    tmpRoots.push(dataRoot, skillsDir);
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://raw.githubusercontent.com/demo/archify/main/skills/archify/SKILL.md') {
+        return new Response('---\nname: archify\ndescription: diagram skill\n---\n# Archify\n', { status: 200 });
+      }
+      if (url === 'https://api.github.com/repos/demo/archify/git/trees/main?recursive=1') {
+        return new Response(
+          JSON.stringify({
+            sha: 'tree-abc',
+            truncated: false,
+            tree: [
+              { path: 'skills/archify/SKILL.md', mode: '100644', type: 'blob', size: 60 },
+              { path: 'skills/archify/bin/render.mjs', mode: '100755', type: 'blob', size: 32 },
+              { path: 'skills/archify/schemas/graph.schema.json', mode: '100644', type: 'blob', size: 22 },
+              { path: 'skills/archify/examples/demo.json', mode: '100644', type: 'blob', size: 15 },
+              { path: '.github/workflows/ci.yml', mode: '100644', type: 'blob', size: 20 },
+              { path: 'skills/archify/node_modules/pkg/index.js', mode: '100644', type: 'blob', size: 20 },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/skills/archify/bin/render.mjs')) {
+        return new Response('#!/usr/bin/env node\nconsole.log("ok");', { status: 200 });
+      }
+      if (url.endsWith('/skills/archify/schemas/graph.schema.json')) {
+        return new Response('{"type":"object"}', { status: 200 });
+      }
+      if (url.endsWith('/skills/archify/examples/demo.json')) {
+        return new Response('{"nodes":[]}', { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    const pkg = await downloadSkillPackageFromGitHub({ repo: 'demo/archify', skillId: 'archify' }, mockFetch);
+    expect(pkg.partialFallback).toBeUndefined();
+    expect(pkg.files.map((f) => f.relativePath).toSorted()).toEqual([
+      'SKILL.md',
+      'bin/render.mjs',
+      'examples/demo.json',
+      'schemas/graph.schema.json',
+    ]);
+    expect(pkg.files.find((f) => f.relativePath === 'bin/render.mjs')?.executable).toBe(true);
+
+    // Even if backendImportSkill only records SKILL.md, companion folders are synced to userSkillsDir
+    const imported = await importSkillPackageToBackend(
+      pkg,
+      async () => ({ skill_name: 'archify' }),
+      async () => skillsDir,
+      dataRoot
+    );
+    expect(imported.success).toBe(true);
+    expect(imported.fileCount).toBe(4);
+    expect(fs.existsSync(path.join(skillsDir, 'archify', 'bin', 'render.mjs'))).toBe(true);
+    expect(fs.existsSync(path.join(skillsDir, 'archify', 'schemas', 'graph.schema.json'))).toBe(true);
+    expect(fs.existsSync(path.join(skillsDir, 'archify', 'examples', 'demo.json'))).toBe(true);
+    expect(fs.existsSync(path.join(skillsDir, 'archify', 'node_modules'))).toBe(false);
+  });
+
+  it('falls back to codeload zipball extraction when Git Trees API is rate-limited (403) and flags legacy v1 installs for upgrade', async () => {
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aionui-skill-zip-data-'));
+    const skillsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aionui-skill-zip-dir-'));
+    tmpRoots.push(dataRoot, skillsDir);
+
+    const buildStoredZip = (entries: Array<{ name: string; content: Buffer }>): Buffer => {
+      const crcTable = new Uint32Array(256);
+      for (let n = 0; n < 256; n += 1) {
+        let c = n;
+        for (let k = 0; k < 8; k += 1) {
+          c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        }
+        crcTable[n] = c >>> 0;
+      }
+      const crc32 = (buf: Buffer): number => {
+        let c = 0xffffffff;
+        for (let i = 0; i < buf.length; i += 1) {
+          c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+        }
+        return (c ^ 0xffffffff) >>> 0;
+      };
+
+      const locals: Buffer[] = [];
+      const centrals: Buffer[] = [];
+      let offset = 0;
+
+      for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name, 'utf-8');
+        const crc = crc32(entry.content);
+
+        const localHeader = Buffer.alloc(30);
+        localHeader.writeUInt32LE(0x04034b50, 0);
+        localHeader.writeUInt16LE(20, 4);
+        localHeader.writeUInt16LE(0, 6);
+        localHeader.writeUInt16LE(0, 8);
+        localHeader.writeUInt32LE(crc, 14);
+        localHeader.writeUInt32LE(entry.content.length, 18);
+        localHeader.writeUInt32LE(entry.content.length, 22);
+        localHeader.writeUInt16LE(nameBuf.length, 26);
+        localHeader.writeUInt16LE(0, 28);
+        locals.push(localHeader, nameBuf, entry.content);
+
+        const central = Buffer.alloc(46);
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt16LE(0x031e, 4);
+        central.writeUInt16LE(20, 6);
+        central.writeUInt16LE(0, 8);
+        central.writeUInt16LE(0, 10);
+        central.writeUInt32LE(crc, 16);
+        central.writeUInt32LE(entry.content.length, 20);
+        central.writeUInt32LE(entry.content.length, 24);
+        central.writeUInt16LE(nameBuf.length, 28);
+        central.writeUInt32LE((0o100755 << 16) >>> 0, 38);
+        central.writeUInt32LE(offset, 42);
+        centrals.push(central, nameBuf);
+
+        offset += localHeader.length + nameBuf.length + entry.content.length;
+      }
+
+      const centralBuf = Buffer.concat(centrals);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(entries.length, 8);
+      eocd.writeUInt16LE(entries.length, 10);
+      eocd.writeUInt32LE(centralBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+
+      return Buffer.concat([...locals, centralBuf, eocd]);
+    };
+
+    const zipBuffer = buildStoredZip([
+      { name: 'archify-main/skills/archify/SKILL.md', content: Buffer.from('# Archify\n', 'utf-8') },
+      { name: 'archify-main/skills/archify/bin/archify-cli.js', content: Buffer.from('#!/usr/bin/env node\n', 'utf-8') },
+      { name: 'archify-main/skills/archify/schemas/node.json', content: Buffer.from('{"id":"string"}', 'utf-8') },
+      { name: 'archify-main/other-dir/ignored.txt', content: Buffer.from('should-not-extract', 'utf-8') },
+    ]);
+
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://raw.githubusercontent.com/demo/archify/main/skills/archify/SKILL.md') {
+        return new Response('---\nname: archify\n---\n# Archify\n', { status: 200 });
+      }
+      if (url.includes('/git/trees/')) {
+        return new Response('rate limited', { status: 403 });
+      }
+      if (url === 'https://codeload.github.com/demo/archify/zip/refs/heads/main') {
+        return new Response(new Uint8Array(zipBuffer), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    // Seed legacy v1 ledger entry (without packageVersion)
+    await importSkillMarkdownToBackend(
+      'archify',
+      '---\nname: archify\n---\n# Archify\n',
+      async () => ({ skill_name: 'archify' }),
+      async () => skillsDir,
+      { repo: 'demo/archify', skillId: 'archify', rawPath: 'skills/archify/SKILL.md', overrideDataDir: dataRoot }
+    );
+
+    const checkRes = await checkMarketplaceUpdates({
+      fetchImpl: mockFetch,
+      overrideDataDir: dataRoot,
+      existingSkillNames: new Set(['archify']),
+    });
+    expect(checkRes.updates.some((u) => u.name === 'archify' && u.currentVersion === '单文件版')).toBe(true);
+
+    const updated = await updateAllMarketplacePlugins({
+      fetchImpl: mockFetch,
+      overrideDataDir: dataRoot,
+      existingSkillNames: new Set(['archify']),
+      backendImportSkill: async () => ({ skill_name: 'archify' }),
+      getUserSkillsDir: async () => skillsDir,
+    });
+    expect(updated.updatedCount).toBe(1);
+    expect(fs.existsSync(path.join(skillsDir, 'archify', 'bin', 'archify-cli.js'))).toBe(true);
+    expect(fs.existsSync(path.join(skillsDir, 'archify', 'schemas', 'node.json'))).toBe(true);
+    expect(fs.existsSync(path.join(skillsDir, 'archify', 'ignored.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(skillsDir, 'other-dir'))).toBe(false);
   });
 });

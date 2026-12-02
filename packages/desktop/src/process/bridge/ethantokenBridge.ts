@@ -25,6 +25,7 @@ import {
   type ModelSettings,
 } from '@/common/config/storage';
 import { unwrapThinkingGatewayUrl } from '@/common/utils/thinkingGatewayUrl';
+import { formatNetworkErrorMessage, resilientFetch } from '../services/resilientFetch';
 import { thinkingEffortGateway } from '../services/thinkingEffortGateway';
 import { IMAGE_GEN_ENV_KEYS } from '@/common/config/imageGenerationMcpEnv';
 import { CAPABILITY_PATTERNS, isLikelyVisionChatModel } from '@/common/utils/modelCapabilities';
@@ -354,11 +355,15 @@ async function newApiFetch<T = unknown>(
   if (options.userId) headers['New-Api-User'] = String(options.userId);
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
 
-  const resp = await fetch(`${ETHANTOKEN_BASE_URL}${endpoint}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  const resp = await resilientFetch(
+    `${ETHANTOKEN_BASE_URL}${endpoint}`,
+    {
+      method: options.method || 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    },
+    { preferDirect: true, timeoutMs: 15000 }
+  );
 
   const text = await resp.text();
   let parsed: { success: boolean; message?: string; data?: T };
@@ -432,18 +437,19 @@ async function ensureApiKey(auth: { accessToken?: string; cookie?: string; userI
 }
 
 async function fetchModelsByApiKey(apiKey: string, baseUrl: string = ETHANTOKEN_BASE_URL): Promise<CatalogParseResult> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     const apiBase = `${baseUrl.replace(/\/+$/, '')}/v1`;
-    const resp = await fetch(`${apiBase}/models`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${apiKey}`,
+    const resp = await resilientFetch(
+      `${apiBase}/models`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
       },
-      signal: controller.signal,
-    });
+      { preferDirect: true, timeoutMs: 15000 }
+    );
     let body: unknown = null;
     try {
       body = await resp.json();
@@ -456,10 +462,8 @@ async function fetchModelsByApiKey(apiKey: string, baseUrl: string = ETHANTOKEN_
       ok: false,
       reason: 'network_error',
       authInvalid: false,
-      message: err instanceof Error ? err.message : String(err),
+      message: formatNetworkErrorMessage(err),
     };
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
@@ -1322,20 +1326,23 @@ export function initEthanTokenBridge(): void {
 
       // Always consult /api/desktop/quota with permanent apiKey so aff_code and daily_bonus stay fresh
       let desktopMeta: NewApiUser | null = null;
+      let quotaAuthInvalid = false;
       if (apiKey && !apiKey.includes('*')) {
         try {
           const desktopRes = await newApiFetch<NewApiUser>('/api/desktop/quota', {
             accessToken: apiKey,
             userId: current.userId,
           });
-          if (desktopRes.status !== 401 && desktopRes.json.success && desktopRes.json.data) {
+          if (desktopRes.status === 401 || desktopRes.status === 403) {
+            quotaAuthInvalid = true;
+          } else if (desktopRes.json.success && desktopRes.json.data) {
             desktopMeta = desktopRes.json.data;
             if (!validUser) {
               validUser = desktopMeta;
             }
           }
         } catch {
-          // ignore desktop quota error and keep last synced snapshot
+          // ignore transient desktop quota network error and keep last synced snapshot
         }
       }
 
@@ -1406,7 +1413,7 @@ export function initEthanTokenBridge(): void {
       };
       const nextStore = upsertAccountInStore(updated, true);
 
-      if (catalogAuthInvalid || !validUser) {
+      if (catalogAuthInvalid || quotaAuthInvalid || ((!apiKey || apiKey.includes('*')) && !validUser)) {
         return toAccountState(nextStore, '登录态已过期');
       }
       return toAccountState(nextStore);

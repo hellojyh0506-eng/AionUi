@@ -6,7 +6,7 @@
 
 import React, { useCallback } from 'react';
 import { Button, Message, Tooltip } from '@arco-design/web-react';
-import { Copy, Earth, FolderOpen } from '@icon-park/react';
+import { Copy, Earth, FolderOpen, Share } from '@icon-park/react';
 import { ipcBridge } from '@/common';
 import { iconColors } from '@/renderer/styles/colors';
 import { copyText } from '@/renderer/utils/ui/clipboard';
@@ -35,8 +35,10 @@ const LocalFileLink: React.FC<LocalFileLinkProps> = ({ reference, children, onOp
       : `L${line}${reference.endLine == null ? (reference.column == null ? '' : `:${reference.column}`) : `-L${reference.endLine}`}`;
   const canOpen = Boolean(onOpen);
   const isDesktop = typeof window !== 'undefined' && Boolean((window as { electronAPI?: unknown }).electronAPI);
+  const isHtml = isHtmlFilePath(filePath);
   const canRevealInFolder = canOpen && isDesktop && Boolean(ipcBridge?.shell?.showItemInFolder?.invoke);
-  const canOpenInBrowser = canOpen && isDesktop && isHtmlFilePath(filePath) && Boolean(ipcBridge?.shell?.openFile?.invoke);
+  const canOpenInBrowser = canOpen && isDesktop && isHtml && Boolean(ipcBridge?.shell?.openFile?.invoke);
+  const canOpenDefaultApp = canOpen && isDesktop && !isHtml && Boolean(ipcBridge?.shell?.openFile?.invoke);
 
   const handleOpen = useCallback(
     (event: Event) => {
@@ -95,23 +97,37 @@ const LocalFileLink: React.FC<LocalFileLinkProps> = ({ reference, children, onOp
 
   return (
     <span
-      className='inline-flex items-center gap-2px max-w-full align-baseline'
+      className='inline-flex items-center gap-2px max-w-full align-baseline rd-6px bg-fill-1/60 px-2px'
       data-local-file-path={filePath}
       data-local-file-line={line}
       title={rawReference}
     >
       {canOpen ? (
-        <Button
-          type='text'
-          size='mini'
-          aria-label={locationLabel ? `${textLabel} ${locationLabel}` : textLabel}
-          className='markdown-local-file-link !px-6px !py-2px !h-auto !leading-normal !align-baseline max-w-full !rd-6px'
-          onClick={handleOpen}
-        >
-          {content}
-        </Button>
+        <Tooltip content={t('preview.clickToPreview', { defaultValue: '点击在右侧预览' })}>
+          <Button
+            type='text'
+            size='mini'
+            aria-label={locationLabel ? `${textLabel} ${locationLabel}` : textLabel}
+            className='markdown-local-file-link !px-6px !py-2px !h-auto !leading-normal !align-baseline max-w-full !rd-6px'
+            onClick={handleOpen}
+          >
+            {content}
+          </Button>
+        </Tooltip>
       ) : (
         <span className='markdown-local-file-link inline-flex items-center gap-4px max-w-full'>{content}</span>
+      )}
+      {canOpenDefaultApp && (
+        <Tooltip content={t('preview.openWithDefaultApp', { defaultValue: '用默认程序打开' })}>
+          <Button
+            aria-label={t('preview.openWithDefaultApp', { defaultValue: 'Open with default app' })}
+            type='text'
+            size='mini'
+            className='markdown-local-file-copy !p-1px !w-20px !h-20px flex-shrink-0'
+            icon={<Share theme='outline' size='14' fill={iconColors.secondary} />}
+            onClick={handleOpenInBrowser}
+          />
+        </Tooltip>
       )}
       {canRevealInFolder && (
         <Tooltip content={t('preview.openLocation', { defaultValue: 'Show in folder' })}>

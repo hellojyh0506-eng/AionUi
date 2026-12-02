@@ -17,6 +17,7 @@ import { initEcosystemBridge } from './ecosystemBridge';
 import { initKnowledgeBridge } from './knowledgeBridge';
 import { initMcpAppsBridge } from './mcpAppsBridge';
 import { initThinkingEffortBridge } from './thinkingEffortBridge';
+import { initShellBridge } from './shellBridge';
 
 export type BridgeDependencies = Record<string, never>;
 
@@ -34,6 +35,7 @@ export function initAllBridges(_deps: BridgeDependencies = {}): void {
   initKnowledgeBridge();
   initMcpAppsBridge();
   initThinkingEffortBridge();
+  initShellBridge();
 }
 
 export {
@@ -44,6 +46,7 @@ export {
   initKnowledgeBridge,
   initMcpAppsBridge,
   initNotificationBridge,
+  initShellBridge,
   initSystemSettingsBridge,
   initThemeBridge,
   initThinkingEffortBridge,

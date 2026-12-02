@@ -70,6 +70,7 @@ export const useUpdateNotificationController = () => {
   const stateRef = useRef(state);
   const restoreDownloadedPendingRef = useRef(true);
   const pendingAutoAvailableRef = useRef<AutoUpdateStatus | null>(null);
+  const startManualInstallDownloadRef = useRef<(() => Promise<void>) | null>(null);
   const dispatch = useCallback((event: UpdateNotificationEvent) => {
     stateRef.current = reduceNotificationState(stateRef.current, event);
     dispatchState(event);
@@ -293,6 +294,10 @@ export const useUpdateNotificationController = () => {
           dispatch({ type: 'autoPreparingInstall', version: evt.version });
           break;
         case 'error':
+          if (stateRef.current.activeTask?.kind === 'auto' && stateRef.current.updateInfo?.recommendedAsset) {
+            void startManualInstallDownloadRef.current?.();
+            break;
+          }
           dispatch({ type: 'autoError', message: evt.error || t('update.downloadFailed') });
           break;
         case 'checking':
@@ -322,22 +327,14 @@ export const useUpdateNotificationController = () => {
   }, [t, i18n.language]);
 
   const openReleasePage = useCallback(() => {
-    if (!state.releasePageUrl) return;
-    void ipcBridge.shell.openExternal.invoke(state.releasePageUrl).catch((error) => {
+    const targetUrl = state.releasePageUrl || RELEASES_PAGE_URL;
+    void ipcBridge.shell.openExternal.invoke(targetUrl).catch((error) => {
       console.error('Failed to open release page:', error);
     });
   }, [state.releasePageUrl]);
 
-  const startAutoDownload = useCallback(async () => {
-    dispatch({ type: 'autoDownloadStarted' });
-    const res = await ipcBridge.autoUpdate.download.invoke();
-    if (!res?.success) {
-      dispatch({ type: 'autoError', message: res?.msg || t('update.downloadStartFailed') });
-    }
-  }, [t]);
-
   const startManualInstallDownload = useCallback(async () => {
-    const asset = state.updateInfo?.recommendedAsset;
+    const asset = stateRef.current.updateInfo?.recommendedAsset;
     if (!asset) return;
 
     const callerDownloadId = uuid();
@@ -358,7 +355,21 @@ export const useUpdateNotificationController = () => {
       downloadId: res.data.downloadId,
       filePath: res.data.file_path,
     });
-  }, [state.updateInfo?.recommendedAsset, t]);
+  }, [t]);
+
+  startManualInstallDownloadRef.current = startManualInstallDownload;
+
+  const startAutoDownload = useCallback(async () => {
+    dispatch({ type: 'autoDownloadStarted' });
+    const res = await ipcBridge.autoUpdate.download.invoke();
+    if (!res?.success) {
+      if (stateRef.current.updateInfo?.recommendedAsset) {
+        await startManualInstallDownload();
+        return;
+      }
+      dispatch({ type: 'autoError', message: res?.msg || t('update.downloadStartFailed') });
+    }
+  }, [startManualInstallDownload, t]);
 
   const startDownload = useCallback(() => {
     if (state.autoUpdateAvailable) {

@@ -314,7 +314,14 @@ const PluginDetailView: React.FC<PluginDetailViewProps> = ({
           Message.error(res.error || `安装 ${plugin.name} 失败`);
           return;
         }
-        Message.success(plugin.isInstalled ? `已更新技能：${res.skillName}` : `已安装并挂载技能：${res.skillName}`);
+        const countSuffix = res.fileCount && res.fileCount > 1 ? `（共 ${res.fileCount} 个文件）` : '';
+        if (res.partialFallback) {
+          Message.warning(`仅下载了 SKILL.md（${res.skillName}），完整仓库文件下载失败，请检查网络或代理后重试更新`);
+        } else {
+          Message.success(
+            plugin.isInstalled ? `已更新技能：${res.skillName}${countSuffix}` : `已安装并挂载技能：${res.skillName}${countSuffix}`
+          );
+        }
       }
       await notifySync();
     } catch (err) {

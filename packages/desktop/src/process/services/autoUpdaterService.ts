@@ -24,7 +24,7 @@ import {
   recordAutoUpdateQuitAndInstall,
   recordAutoUpdateStatus,
 } from './autoUpdateDiagnostics';
-import { buildCdnFeedOptions } from './updateFeed';
+import { buildCdnFeedOptions, CDN_BACKUP_UPDATE_BASE_URL } from './updateFeed';
 
 const FORCE_DEV_AUTO_UPDATE_ENV = 'AIONUI_FORCE_DEV_AUTO_UPDATE';
 const DEBUG_AUTO_UPDATE_CURRENT_VERSION_ENV = 'AIONUI_DEBUG_AUTO_UPDATE_CURRENT_VERSION';
@@ -108,6 +108,8 @@ class AutoUpdaterService extends EventEmitter {
   private _activeDownloadPromise: Promise<{ success: boolean; error?: string }> | null = null;
   private _activeDownloadCancellationToken: CancellationToken | null = null;
   private _ignoreActiveDownloadEvents = false;
+  private _usingBackupFeed = false;
+  private _suppressAutoErrorBroadcast = false;
   private _nativeInstallReady = process.platform !== 'darwin';
   private _nativeInstallReadyWait: {
     promise: Promise<void>;
@@ -271,6 +273,8 @@ class AutoUpdaterService extends EventEmitter {
     this._activeDownloadPromise = null;
     this._activeDownloadCancellationToken = null;
     this._ignoreActiveDownloadEvents = false;
+    this._usingBackupFeed = false;
+    this._suppressAutoErrorBroadcast = false;
     this.clearNativeInstallReadyWait();
     this._nativeInstallReady = process.platform !== 'darwin';
     this._downloadedUpdateVersion = undefined;
@@ -289,6 +293,8 @@ class AutoUpdaterService extends EventEmitter {
     this._activeDownloadPromise = null;
     this._activeDownloadCancellationToken = null;
     this._ignoreActiveDownloadEvents = false;
+    this._usingBackupFeed = false;
+    this._suppressAutoErrorBroadcast = false;
     this.clearNativeInstallReadyWait();
     this._nativeInstallReady = process.platform !== 'darwin';
     this._downloadedUpdateVersion = undefined;
@@ -443,8 +449,8 @@ class AutoUpdaterService extends EventEmitter {
     });
 
     register('error', (error: Error) => {
-      if (this._ignoreActiveDownloadEvents) {
-        log.debug('[auto-update] Ignoring error after cancellation');
+      if (this._ignoreActiveDownloadEvents || this._suppressAutoErrorBroadcast) {
+        log.debug('[auto-update] Suppressing intermediate autoUpdater error event:', error.message);
         return;
       }
       log.error('Auto-updater error:', error);
@@ -603,11 +609,34 @@ class AutoUpdaterService extends EventEmitter {
     }
   }
 
+  private isTransientNetworkError(error: unknown): boolean {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!message || /cancel/i.test(message)) return false;
+    return /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|ERR_CONNECTION|ERR_PROXY|ERR_TUNNEL|ERR_SSL|ERR_NAME_NOT_RESOLVED|socket hang up|network|certificate|timeout|502|503|504/i.test(
+      message
+    );
+  }
+
+  private switchToBackupCdnFeed(): void {
+    this._usingBackupFeed = true;
+    autoUpdater.setFeedURL(buildCdnFeedOptions(CDN_BACKUP_UPDATE_BASE_URL));
+    log.warn('[auto-update] Switched updater feed to Cloudflare backup CDN:', CDN_BACKUP_UPDATE_BASE_URL);
+  }
+
+  private resetToPrimaryCdnFeedIfNeeded(): void {
+    if (!this._usingBackupFeed) return;
+    this._usingBackupFeed = false;
+    autoUpdater.setFeedURL(buildCdnFeedOptions());
+    log.info('[auto-update] Restored updater feed to primary CDN');
+  }
+
   async checkForUpdates(): Promise<{ success: boolean; updateInfo?: UpdateInfo; error?: string }> {
     try {
       if (!this._isInitialized) {
         throw new Error('AutoUpdaterService not initialized');
       }
+
+      this.resetToPrimaryCdnFeedIfNeeded();
 
       log.debug('[auto-update] checkForUpdates requested', {
         allowPrerelease: this._allowPrerelease,
@@ -622,7 +651,21 @@ class AutoUpdaterService extends EventEmitter {
         return { success: true };
       }
 
-      const result = await autoUpdater.checkForUpdates();
+      let result: Awaited<ReturnType<typeof autoUpdater.checkForUpdates>>;
+      this._suppressAutoErrorBroadcast = true;
+      try {
+        result = await autoUpdater.checkForUpdates();
+      } catch (primaryError) {
+        this._suppressAutoErrorBroadcast = false;
+        if (!this.isTransientNetworkError(primaryError)) {
+          throw primaryError;
+        }
+        log.warn('[auto-update] Primary CDN checkForUpdates failed, retrying backup CDN:', primaryError);
+        this.switchToBackupCdnFeed();
+        result = await autoUpdater.checkForUpdates();
+      } finally {
+        this._suppressAutoErrorBroadcast = false;
+      }
       if (!result) {
         const { default: i18n } = await import('./i18n');
         log.debug('[auto-update] checkForUpdates returned null');
@@ -805,7 +848,26 @@ class AutoUpdaterService extends EventEmitter {
 
         log.debug('[auto-update] downloadUpdate requested');
         this._ignoreActiveDownloadEvents = false;
-        await autoUpdater.downloadUpdate(cancellationToken);
+        this._suppressAutoErrorBroadcast = true;
+        try {
+          await autoUpdater.downloadUpdate(cancellationToken);
+        } catch (primaryError) {
+          this._suppressAutoErrorBroadcast = false;
+          if (
+            primaryError instanceof CancellationError ||
+            (primaryError instanceof Error && primaryError.message === 'cancelled') ||
+            !this.isTransientNetworkError(primaryError) ||
+            this._usingBackupFeed
+          ) {
+            throw primaryError;
+          }
+          log.warn('[auto-update] Primary CDN downloadUpdate failed, retrying backup CDN:', primaryError);
+          this.switchToBackupCdnFeed();
+          await autoUpdater.checkForUpdates();
+          await autoUpdater.downloadUpdate(cancellationToken);
+        } finally {
+          this._suppressAutoErrorBroadcast = false;
+        }
         log.debug('[auto-update] downloadUpdate started');
         return { success: true };
       } catch (error) {

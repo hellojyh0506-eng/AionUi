@@ -137,7 +137,16 @@ const UpdateNotificationCard: React.FC = () => {
       case 'success':
         return <div className='py-16px text-13px text-t-secondary break-all'>{state.downloadPath}</div>;
       case 'error':
-        return <div className='py-16px text-13px text-[rgb(var(--danger-6))]'>{state.errorMsg}</div>;
+        return (
+          <div className='py-16px text-13px text-[rgb(var(--danger-6))]'>
+            <div>{state.errorMsg}</div>
+            {/fetch failed|ECONN|ETIMEDOUT|ENOTFOUND|PROXY|TUNNEL|ERR_CONNECTION/i.test(state.errorMsg) && (
+              <div className='mt-6px text-12px text-t-tertiary leading-relaxed'>
+                检测到代理/VPN 或网络波动，可点击重试或直接前往官网免代理下载
+              </div>
+            )}
+          </div>
+        );
       case 'installer-last-failure':
         return (
           <div className='py-6px text-13px text-t-secondary leading-relaxed max-w-360px'>
@@ -190,11 +199,9 @@ const UpdateNotificationCard: React.FC = () => {
           <Button size='small' className={ACTION_BTN_CLASS} onClick={() => void actions.checkForUpdates()}>
             {t('common.retry')}
           </Button>
-          {state.releasePageUrl && (
-            <Button type='primary' size='small' className={ACTION_BTN_CLASS} onClick={actions.openReleasePage}>
-              {t('update.goToRelease')}
-            </Button>
-          )}
+          <Button type='primary' size='small' className={ACTION_BTN_CLASS} onClick={actions.openReleasePage}>
+            {t('update.goToRelease')}
+          </Button>
         </>
       );
     }

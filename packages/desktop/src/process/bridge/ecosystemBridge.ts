@@ -19,15 +19,16 @@ import {
 } from '../services/ecosystem/globalMemory';
 import {
   checkMarketplaceUpdates,
-  downloadSkillMarkdownFromGitHub,
+  downloadSkillPackageFromGitHub,
   getPluginDetails,
-  importSkillMarkdownToBackend,
+  importSkillPackageToBackend,
   installMcpItemToBackend,
   searchMcpMarketplace,
   searchSkillsMarketplace,
   syncMarketplaceMetadata,
   updateAllMarketplacePlugins,
 } from '../services/ecosystem/marketplaceService';
+import { createProxyAwareFetch } from '../services/resilientFetch';
 import { inspectRuntimeEnvironment, installManagedUv } from '../services/ecosystem/runtimeEnvironment';
 import type { EcosystemClientId, ScannedRuleItem, ScannedSkillItem } from '../services/ecosystem/types';
 
@@ -42,6 +43,7 @@ interface BackendSkillImportResponse {
 }
 
 let cachedScanOutcome: FullScanOutcome | null = null;
+const marketplaceFetch = createProxyAwareFetch(false);
 
 async function fetchExistingSkillAndMcpSets(): Promise<{
   existingSkillNames: Set<string>;
@@ -277,7 +279,7 @@ export function initEcosystemBridge(): void {
 
   ipcBridge.ecosystem.searchMcpMarketplace.provider(async (req) => {
     const { existingMcpNames } = await fetchExistingSkillAndMcpSets();
-    return await searchMcpMarketplace(req?.query || '', existingMcpNames, fetch, undefined, req?.cursor);
+    return await searchMcpMarketplace(req?.query || '', existingMcpNames, marketplaceFetch, undefined, req?.cursor);
   });
 
   ipcBridge.ecosystem.installMcpFromMarketplace.provider(async (req) => {
@@ -313,26 +315,19 @@ export function initEcosystemBridge(): void {
 
   ipcBridge.ecosystem.searchSkillsMarketplace.provider(async (req) => {
     const { existingSkillNames } = await fetchExistingSkillAndMcpSets();
-    return await searchSkillsMarketplace(req?.query || '', existingSkillNames);
+    return await searchSkillsMarketplace(req?.query || '', existingSkillNames, marketplaceFetch);
   });
 
   ipcBridge.ecosystem.installSkillFromMarketplace.provider(async (req) => {
     try {
-      const downloaded = await downloadSkillMarkdownFromGitHub(req);
-      const res = await importSkillMarkdownToBackend(
-        downloaded.skillName,
-        downloaded.markdown,
+      const downloaded = await downloadSkillPackageFromGitHub(req, marketplaceFetch);
+      const res = await importSkillPackageToBackend(
+        downloaded,
         async (skillPath) =>
           await httpRequest<BackendSkillImportResponse>('POST', '/api/skills/import', { skill_path: skillPath }),
         async () => {
           const paths = await httpRequest<{ user_skills_dir?: string }>('GET', '/api/skills/paths');
           return paths?.user_skills_dir;
-        },
-        {
-          repo: downloaded.repo,
-          skillId: downloaded.skillId,
-          rawPath: downloaded.rawPath,
-          sha256: downloaded.sha256,
         }
       );
       if (res.success && res.skillName) {
@@ -352,6 +347,7 @@ export function initEcosystemBridge(): void {
     const { existingMcpNames, existingSkillNames } = await fetchExistingSkillAndMcpSets();
     return await syncMarketplaceMetadata({
       force: Boolean(req && 'force' in req && req.force),
+      fetchImpl: marketplaceFetch,
       existingMcpNames,
       existingSkillNames,
     });
@@ -359,12 +355,13 @@ export function initEcosystemBridge(): void {
 
   ipcBridge.ecosystem.checkUpdates.provider(async () => {
     const { existingMcpNames, existingSkillNames } = await fetchExistingSkillAndMcpSets();
-    return await checkMarketplaceUpdates({ existingMcpNames, existingSkillNames });
+    return await checkMarketplaceUpdates({ fetchImpl: marketplaceFetch, existingMcpNames, existingSkillNames });
   });
 
   ipcBridge.ecosystem.updateAllPlugins.provider(async () => {
     const { existingMcpNames, existingSkillNames } = await fetchExistingSkillAndMcpSets();
     return await updateAllMarketplacePlugins({
+      fetchImpl: marketplaceFetch,
       existingMcpNames,
       existingSkillNames,
       backendImportSkill: async (skillPath) =>
@@ -382,6 +379,7 @@ export function initEcosystemBridge(): void {
 
   ipcBridge.ecosystem.getPluginDetails.provider(async (req) => {
     return await getPluginDetails(req, {
+      fetchImpl: marketplaceFetch,
       getUserSkillsDir: async () => {
         const paths = await httpRequest<{ user_skills_dir?: string }>('GET', '/api/skills/paths').catch(
           (): undefined => undefined

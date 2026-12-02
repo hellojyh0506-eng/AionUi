@@ -155,11 +155,38 @@ const httpGetClientSetting = <T>(key: string) => ({
 });
 
 // ---------------------------------------------------------------------------
-// Shell — routed to POST /api/shell/*
+// Shell — native Electron IPC first on Desktop (exact Explorer file select),
+// with HTTP /api/shell/* fallback for WebUI browser mode.
 // ---------------------------------------------------------------------------
+const nativeOpenFile = bridge.buildProvider<void, string>('shell.open-file');
+const nativeShowItemInFolder = bridge.buildProvider<void, string>('shell.show-item-in-folder');
+const httpOpenFile = httpPost<void, string>('/api/shell/open-file', (file_path) => ({ file_path }));
+const httpShowItemInFolder = httpPost<void, string>('/api/shell/show-item-in-folder', (file_path) => ({ file_path }));
+
+function desktopFirstShellBridge(
+  nativeBridge: typeof nativeOpenFile,
+  httpBridge: ReturnType<typeof httpPost<void, string>>
+) {
+  return {
+    provider: nativeBridge.provider,
+    invoke: async (file_path: string): Promise<void> => {
+      const hasElectronApi =
+        typeof window !== 'undefined' && Boolean((window as { electronAPI?: unknown }).electronAPI);
+      if (hasElectronApi) {
+        try {
+          return await nativeBridge.invoke(file_path);
+        } catch {
+          // Fall back to backend HTTP route if native IPC handler is unavailable
+        }
+      }
+      return httpBridge.invoke(file_path);
+    },
+  };
+}
+
 export const shell = {
-  openFile: httpPost<void, string>('/api/shell/open-file', (file_path) => ({ file_path })),
-  showItemInFolder: httpPost<void, string>('/api/shell/show-item-in-folder', (file_path) => ({ file_path })),
+  openFile: desktopFirstShellBridge(nativeOpenFile, httpOpenFile),
+  showItemInFolder: desktopFirstShellBridge(nativeShowItemInFolder, httpShowItemInFolder),
   openExternal: httpPost<void, string>('/api/shell/open-external', (url) => ({ url })),
   checkToolInstalled: httpPost<boolean, { tool: string }>('/api/shell/check-tool-installed'),
   openFolderWith: httpPost<void, { folder_path: string; tool: 'vscode' | 'terminal' | 'explorer' }>(

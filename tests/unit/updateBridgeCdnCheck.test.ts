@@ -122,6 +122,7 @@ const getCheckHandler = async () => {
 
 type FetchScenario = {
   cdn?: () => Promise<Response> | Response;
+  backupCdn?: () => Promise<Response> | Response;
   github?: () => Promise<Response> | Response;
 };
 
@@ -131,6 +132,10 @@ const stubFetch = (scenario: FetchScenario) => {
     if (url.startsWith('https://ethantoken.top/downloads/releases/latest')) {
       if (!scenario.cdn) throw new Error('unexpected CDN request');
       return scenario.cdn();
+    }
+    if (url.startsWith('https://cf.ethantoken.top/downloads/releases/latest')) {
+      if (!scenario.backupCdn) throw new Error('unexpected backup CDN request');
+      return scenario.backupCdn();
     }
     if (url.startsWith('https://api.github.com/')) {
       if (!scenario.github) throw new Error('github unreachable');
@@ -214,5 +219,19 @@ describe('update.check CDN-first', () => {
     const handler = await getCheckHandler();
     const res = await handler({});
     expect(res.success).toBe(false);
+  });
+
+  it('fails over to cf.ethantoken.top backup mirror when primary CDN throws fetch failed', async () => {
+    stubFetch({
+      cdn: () => {
+        throw new TypeError('fetch failed');
+      },
+      backupCdn: () => ymlResponse(CDN_YML),
+    });
+    const handler = await getCheckHandler();
+    const res = await handler({});
+    expect(res.success).toBe(true);
+    expect(res.data?.updateAvailable).toBe(true);
+    expect(res.data?.latest?.version).toBe('2.1.45');
   });
 });

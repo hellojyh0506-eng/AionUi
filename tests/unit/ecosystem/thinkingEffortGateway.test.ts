@@ -16,6 +16,9 @@ import {
 } from '@/common/utils/thinkingGatewayUrl';
 import {
   applyThinkingEffortToRequestBody,
+  modelSupportsNoneEffort,
+  parseAllowedEffortsFromError,
+  sanitizeThinkingRequestBody,
   ThinkingEffortGateway,
 } from '@/process/services/thinkingEffortGateway';
 
@@ -90,8 +93,15 @@ describe('applyThinkingEffortToRequestBody', () => {
     );
     expect(gptXhigh.body.reasoning_effort).toBe('xhigh');
 
-    const responsesOff = applyThinkingEffortToRequestBody(
+    const responsesClamped = applyThinkingEffortToRequestBody(
       { model: 'gpt-6.2-sol', input: 'hi' },
+      'off',
+      '/responses'
+    );
+    expect(responsesClamped.body.reasoning).toEqual({ effort: 'low' });
+
+    const responsesOff = applyThinkingEffortToRequestBody(
+      { model: 'gpt-4o-mini', input: 'hi' },
       'off',
       '/responses'
     );
@@ -232,5 +242,114 @@ describe('ThinkingEffortGateway live loopback HTTP integration', () => {
       body: JSON.stringify({ model: 'deepseek-v4.1-flash', messages: [] }),
     });
     expect(badResp.status).toBe(403);
+  });
+
+  it('sanitizes Autocompact reasoning_effort="none" on gpt-6.2-sol even when slider is unset', async () => {
+    expect(modelSupportsNoneEffort('gpt-6.2-sol')).toBe(false);
+    expect(modelSupportsNoneEffort('deepseek-v4.1-flash')).toBe(true);
+    expect(modelSupportsNoneEffort('gemini-2.5-flash')).toBe(true);
+    expect(parseAllowedEffortsFromError('gpt-6.2-sol does not support reasoning effort "none"; use low, medium, high, xhigh or max')).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+
+    const sanitized = sanitizeThinkingRequestBody(
+      { model: 'gpt-6.2-sol', reasoning_effort: 'none', messages: [] },
+      '/chat/completions'
+    );
+    expect(sanitized.modified).toBe(true);
+    expect(sanitized.body.reasoning_effort).toBe('low');
+
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const upstreamServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Record<string, unknown>;
+        receivedBodies.push(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    const upstreamPort = await new Promise<number>((resolve) => {
+      upstreamServer.listen(0, '127.0.0.1', () => resolve((upstreamServer.address() as { port: number }).port));
+    });
+    cleanups.push(() => new Promise<void>((resolve) => upstreamServer.close(() => resolve())));
+
+    const gateway = new ThinkingEffortGateway({ upstreamFetch: fetch });
+    const { port, token } = await gateway.start();
+    cleanups.push(() => gateway.close());
+
+    const wrappedBase = wrapThinkingGatewayUrl(`http://127.0.0.1:${upstreamPort}/v1`, port, token);
+
+    // No slider selection made at all; Autocompact sends reasoning_effort: 'none'
+    const resp = await fetch(`${wrappedBase}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-6.2-sol', reasoning_effort: 'none', messages: [{ role: 'user', content: 'compact' }] }),
+    });
+    expect(resp.status).toBe(200);
+    expect(receivedBodies[0].reasoning_effort).toBe('low');
+  });
+
+  it('auto-retries HTTP 400 reasoning effort rejections and learns the model constraint for subsequent calls', async () => {
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const upstreamServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Record<string, unknown>;
+        receivedBodies.push(parsed);
+        if (parsed.reasoning_effort === 'none') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: {
+                message: 'gpt-7.0-omega does not support reasoning effort "none"; use low, medium, high',
+                type: 'invalid_request_error',
+              },
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, effort: parsed.reasoning_effort }));
+      });
+    });
+
+    const upstreamPort = await new Promise<number>((resolve) => {
+      upstreamServer.listen(0, '127.0.0.1', () => resolve((upstreamServer.address() as { port: number }).port));
+    });
+    cleanups.push(() => new Promise<void>((resolve) => upstreamServer.close(() => resolve())));
+
+    const gateway = new ThinkingEffortGateway({ upstreamFetch: fetch });
+    const { port, token } = await gateway.start();
+    cleanups.push(() => gateway.close());
+
+    const wrappedBase = wrapThinkingGatewayUrl(`http://127.0.0.1:${upstreamPort}/v1`, port, token);
+
+    // First call on unknown future model: triggers 400 once, gateway retries as 'low' transparently
+    const firstResp = await fetch(`${wrappedBase}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-7.0-omega', reasoning_effort: 'none', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(firstResp.status).toBe(200);
+    expect(await firstResp.json()).toEqual({ ok: true, effort: 'low' });
+    expect(receivedBodies.map((b) => b.reasoning_effort)).toEqual(['none', 'low']);
+
+    // Second call uses learned policy directly without triggering another 400
+    const secondResp = await fetch(`${wrappedBase}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-7.0-omega', reasoning_effort: 'none', messages: [{ role: 'user', content: 'hi2' }] }),
+    });
+    expect(secondResp.status).toBe(200);
+    expect(receivedBodies.length).toBe(3);
+    expect(receivedBodies[2].reasoning_effort).toBe('low');
   });
 });

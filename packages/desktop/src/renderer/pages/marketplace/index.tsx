@@ -525,7 +525,12 @@ const MarketplacePage: React.FC = () => {
       }
       await Promise.all([mutate('skills.list'), mutate('assistants.list'), mutate('agents.boundAssistants.list')]);
       window.dispatchEvent(new CustomEvent('ethantoken:ecosystem-updated'));
-      Message.success(skill.installed ? `已更新技能：${res.skillName}` : `已安装并挂载技能：${res.skillName}`);
+      const countSuffix = res.fileCount && res.fileCount > 1 ? `（共 ${res.fileCount} 个文件）` : '';
+      if (res.partialFallback) {
+        Message.warning(`仅下载了 SKILL.md（${res.skillName}），完整仓库文件下载失败，请检查网络或代理后点击更新重试`);
+      } else {
+        Message.success(skill.installed ? `已更新技能：${res.skillName}${countSuffix}` : `已安装并挂载技能：${res.skillName}${countSuffix}`);
+      }
       await loadCatalogs(query);
       await runUpdateCheck(true);
     } catch (err) {
@@ -600,7 +605,12 @@ const MarketplacePage: React.FC = () => {
       await Promise.all([mutate('skills.list'), mutate('assistants.list'), mutate('agents.boundAssistants.list')]);
       window.dispatchEvent(new CustomEvent('ethantoken:ecosystem-updated'));
       setCustomRepoInput('');
-      Message.success(`已安装并挂载技能：${res.skillName}`);
+      const countSuffix = res.fileCount && res.fileCount > 1 ? `（共 ${res.fileCount} 个文件）` : '';
+      if (res.partialFallback) {
+        Message.warning(`仅下载了 SKILL.md（${res.skillName}），完整仓库文件下载失败，请检查网络或代理后重试`);
+      } else {
+        Message.success(`已安装并挂载技能：${res.skillName}${countSuffix}`);
+      }
       await loadCatalogs(query);
     } catch (err) {
       Message.error(err instanceof Error ? err.message : '安装失败');

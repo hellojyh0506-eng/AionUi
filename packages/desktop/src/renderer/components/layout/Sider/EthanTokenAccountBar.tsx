@@ -14,6 +14,11 @@ import type { EthanTokenAccountState, EthanTokenLedgerData } from '@/common/adap
 import { PROVIDERS_SWR_KEY } from '@/renderer/hooks/agent/useModelProviderList';
 import type { SiderTooltipProps } from '@renderer/utils/ui/siderTooltip';
 import { isElectronDesktop, openExternalUrl } from '@/renderer/utils/platform';
+import {
+  getCheckinCycleKey,
+  getHoursLeftInCheckinCycle,
+  msUntilNextCheckinCycle,
+} from '@/renderer/utils/dailyCheckinCycle';
 import wechatQrImg from '@renderer/assets/ethantoken-wechat-qr.png';
 import MigrationModal from '@/renderer/components/ecosystem/MigrationModal';
 
@@ -62,15 +67,6 @@ const DEFAULT_COMMUNITY_CONFIG: CommunityConfig = {
 
 const MONO_STYLE: React.CSSProperties = {
   fontFamily: '"JetBrains Mono", "Cascadia Mono", Consolas, monospace',
-};
-
-const getHoursLeftToday = (expiredTime?: number): number => {
-  if (expiredTime && expiredTime > 0) {
-    return Math.max(1, Math.ceil((expiredTime * 1000 - Date.now()) / 3600000));
-  }
-  const now = new Date();
-  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0);
-  return Math.max(1, Math.ceil((midnight.getTime() - now.getTime()) / 3600000));
 };
 
 const formatTokensCompact = (count: number): string => {
@@ -194,8 +190,9 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
   const [popoverOpen, setPopoverOpen] = useState(false);
 
   const [claiming, setClaiming] = useState(false);
-  const [justClaimed, setJustClaimed] = useState(false);
-  const [bubbleDismissed, setBubbleDismissed] = useState(false);
+  const [currentCycleKey, setCurrentCycleKey] = useState(() => getCheckinCycleKey());
+  const [claimedScopeKey, setClaimedScopeKey] = useState<string | null>(null);
+  const [dismissedScopeKey, setDismissedScopeKey] = useState<string | null>(null);
   const [bubbleHiding, setBubbleHiding] = useState(false);
 
   const [ledgerModalOpen, setLedgerModalOpen] = useState(false);
@@ -342,36 +339,64 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
   }, [groupModalOpen]);
 
   const bonus = account.dailyBonus;
+  const activeScopeKey = account.userId ? `${account.userId}:${currentCycleKey}` : null;
+  const justClaimed = Boolean(activeScopeKey && claimedScopeKey === activeScopeKey);
+  const bubbleDismissed = Boolean(activeScopeKey && dismissedScopeKey === activeScopeKey);
   const isBonusActive = Boolean(
     bonus?.claimed && bonus.remainUsd > 0.0005 && (!bonus.expiredTime || bonus.expiredTime * 1000 > Date.now())
   );
 
   const lastFocusRefreshRef = useRef(0);
 
+  const refreshAccountAndCheckCycle = useCallback(() => {
+    const nextCycle = getCheckinCycleKey();
+    setCurrentCycleKey((prev) => (prev === nextCycle ? prev : nextCycle));
+    void ipcBridge.ethantoken.refresh.invoke().then((fresh) => {
+      setAccount(fresh);
+      void syncFrontendCaches();
+    });
+  }, [syncFrontendCaches]);
+
   useEffect(() => {
     if (!account.loggedIn) return;
+    let boundaryTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const armBoundaryTimer = () => {
+      const delayMs = msUntilNextCheckinCycle() + 1500;
+      boundaryTimer = setTimeout(() => {
+        if (disposed) return;
+        setBubbleHiding(false);
+        refreshAccountAndCheckCycle();
+        armBoundaryTimer();
+      }, delayMs);
+    };
+    armBoundaryTimer();
+
     const timer = setInterval(() => {
-      void ipcBridge.ethantoken.refresh.invoke().then((fresh) => {
-        setAccount(fresh);
-        void syncFrontendCaches();
-      });
+      refreshAccountAndCheckCycle();
     }, 60000);
 
-    const handleFocus = () => {
+    const handleFocusOrVisible = () => {
+      if (document.hidden) return;
       const now = Date.now();
-      if (now - lastFocusRefreshRef.current < 10000) return;
+      const nextCycle = getCheckinCycleKey(now);
+      const cycleChanged = nextCycle !== currentCycleKey;
+      if (!cycleChanged && now - lastFocusRefreshRef.current < 10000) return;
       lastFocusRefreshRef.current = now;
-      void ipcBridge.ethantoken.refresh.invoke().then((fresh) => {
-        setAccount(fresh);
-        void syncFrontendCaches();
-      });
+      refreshAccountAndCheckCycle();
     };
-    window.addEventListener('focus', handleFocus);
+
+    window.addEventListener('focus', handleFocusOrVisible);
+    document.addEventListener('visibilitychange', handleFocusOrVisible);
     return () => {
+      disposed = true;
+      if (boundaryTimer) clearTimeout(boundaryTimer);
       clearInterval(timer);
-      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('focus', handleFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleFocusOrVisible);
     };
-  }, [account.loggedIn, syncFrontendCaches]);
+  }, [account.loggedIn, currentCycleKey, refreshAccountAndCheckCycle]);
 
   const handleLogin = async () => {
     if (!isDesktop) {
@@ -427,8 +452,7 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
         return;
       }
       setAccount(res);
-      setBubbleDismissed(false);
-      setJustClaimed(false);
+      setBubbleHiding(false);
       if (res.loggedIn) {
         await syncFrontendCaches();
         Message.success(`已登录 ${res.username}，模型与工具已同步`);
@@ -464,8 +488,7 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
     try {
       const res = await ipcBridge.ethantoken.switchAccount.invoke({ userId });
       setAccount(res);
-      setBubbleDismissed(false);
-      setJustClaimed(false);
+      setBubbleHiding(false);
       if (res.loggedIn && !res.error) {
         await syncFrontendCaches();
         Message.success(`已切换到 ${res.username}`);
@@ -522,6 +545,7 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
     e.stopPropagation();
     if (claiming || justClaimed) return;
     setClaiming(true);
+    const claimScope = account.userId ? `${account.userId}:${getCheckinCycleKey()}` : null;
     try {
       const res = await ipcBridge.ethantoken.checkin.invoke();
       setAccount(res);
@@ -530,12 +554,16 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
         return;
       }
       await syncFrontendCaches();
-      setJustClaimed(true);
-      Message.success('已领取 $0.20 今日限时额度（今晚 24:00 过期）');
+      if (claimScope) {
+        setClaimedScopeKey(claimScope);
+      }
+      Message.success('已领取 $0.20 今日限时额度（次日 08:00 过期）');
       setTimeout(() => {
         setBubbleHiding(true);
         setTimeout(() => {
-          setBubbleDismissed(true);
+          if (claimScope) {
+            setDismissedScopeKey(claimScope);
+          }
           setBubbleHiding(false);
         }, 220);
       }, 950);
@@ -548,9 +576,12 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
 
   const handleDismissBubble = (e: React.MouseEvent) => {
     e.stopPropagation();
+    const dismissScope = activeScopeKey;
     setBubbleHiding(true);
     setTimeout(() => {
-      setBubbleDismissed(true);
+      if (dismissScope) {
+        setDismissedScopeKey(dismissScope);
+      }
       setBubbleHiding(false);
     }, 200);
   };
@@ -561,7 +592,7 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
   const permanentQuotaText = `$${(account.quotaUsd ?? 0).toFixed(2)}`;
   const hasAttentionDot = Boolean(account.error) || (account.loggedIn && (account.quotaUsd ?? 0) < 0.05);
 
-  const hoursLeftToday = getHoursLeftToday(bonus?.expiredTime);
+  const hoursLeftToday = getHoursLeftInCheckinCycle(bonus?.expiredTime);
   const needsDailyCheckin = Boolean(account.loggedIn && bonus && !bonus.claimed);
   const showCheckinBubble =
     !collapsed && account.loggedIn && !bubbleDismissed && !popoverOpen && !authPending && (needsDailyCheckin || justClaimed);
@@ -663,6 +694,21 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
                 </span>
                 <span className='text-11px text-t-secondary whitespace-nowrap'>剩 {hoursLeftToday}h 过期</span>
               </div>
+            )}
+
+            {needsDailyCheckin && (
+              <button
+                type='button'
+                disabled={claiming}
+                onClick={(e) => void handleBubbleClaim(e)}
+                className='mt-10px w-full h-30px px-10px b-none rd-10px cursor-pointer bg-[#15803d]/[0.10] hover:bg-[#15803d]/[0.16] dark:bg-[#34d399]/[0.14] dark:hover:bg-[#34d399]/[0.20] text-[#15803d] dark:text-[#34d399] flex items-center justify-between gap-6px text-11.5px font-600 transition-colors disabled:opacity-50'
+              >
+                <span className='flex items-center gap-6px'>
+                  <GiftIcon />
+                  <span>每日签到 · 领 $0.20</span>
+                </span>
+                <span>{claiming ? '领取中...' : '立即领取'}</span>
+              </button>
             )}
           </div>
 
@@ -1265,7 +1311,7 @@ const EthanTokenAccountBar: React.FC<EthanTokenAccountBarProps> = ({
                   <span className='text-12.5px font-600 text-t-primary whitespace-nowrap'>
                     {justClaimed ? '今日已签到' : '每日签到'}
                   </span>
-                  <span className='text-11px text-t-tertiary whitespace-nowrap'>当日有效</span>
+                  <span className='text-11px text-t-tertiary whitespace-nowrap'>每日 08:00 刷新</span>
                 </span>
                 <button
                   type='button'

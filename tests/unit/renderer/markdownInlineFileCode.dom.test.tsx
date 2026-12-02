@@ -76,6 +76,7 @@ vi.mock('@icon-park/react', () => ({
   Copy: () => <span data-testid='copy-icon' />,
   FolderOpen: () => <span data-testid='folder-open-icon' />,
   Earth: () => <span data-testid='earth-icon' />,
+  Share: () => <span data-testid='share-icon' />,
   Down: () => <span />,
   Up: () => <span />,
 }));
@@ -244,5 +245,20 @@ describe('MarkdownView inline local file and standalone image rendering', () => 
       expect.objectContaining({ filePath: spacePath, rawReference: spacePath })
     );
     expect(screen.getAllByRole('button', { name: 'Open in system browser' })).toHaveLength(2);
+  });
+
+  it('provides 1-click Open with default app alongside Show in folder for non-HTML files', () => {
+    const onLocalFileLink = vi.fn();
+    const mdPath = 'D:\\Workspace\\memory-extraction-prompt.md';
+
+    render(<MarkdownView onLocalFileLink={onLocalFileLink}>{`参考文件：\`${mdPath}\``}</MarkdownView>);
+
+    const defaultAppBtn = screen.getByRole('button', { name: 'Open with default app' });
+    fireEvent.click(defaultAppBtn);
+    expect(openFileMock).toHaveBeenCalledWith(mdPath);
+
+    const revealBtn = screen.getByRole('button', { name: 'Show in folder' });
+    fireEvent.click(revealBtn);
+    expect(showItemInFolderMock).toHaveBeenCalledWith(mdPath);
   });
 });
