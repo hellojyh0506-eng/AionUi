@@ -7,6 +7,7 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ConversationProvider } from '@/renderer/hooks/context/ConversationContext';
 import MarkdownView from '@/renderer/components/Markdown';
 
 const copyTextMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
@@ -59,6 +60,7 @@ vi.mock('@icon-park/react', () => ({
   Copy: () => <span data-testid='copy-icon' />,
   FolderOpen: () => <span data-testid='folder-open-icon' />,
   Earth: () => <span data-testid='earth-icon' />,
+  Share: () => <span data-testid='share-icon' />,
 }));
 
 vi.mock('react-i18next', () => ({
@@ -240,5 +242,35 @@ describe('MarkdownView local file links', () => {
     const link = screen.getByRole('link', { name: 'https://example.com' });
     expect(link).toHaveAttribute('href', 'https://example.com');
     expect(container.textContent).toBe('链接 https://example.com，测试');
+  });
+
+  it('renders sandbox:/ Windows image and download links with interactive preview and path actions', () => {
+    const onLocalFileLink = vi.fn();
+    const imgPath = 'C:/Users/86137/AppData/Roaming/AionUi/aionui/resume.jpg';
+
+    render(
+      <ConversationProvider
+        value={{ conversation_id: 'c1', workspace: 'C:\\Users\\86137\\AppData\\Roaming\\AionUi\\aionui', type: 'aionrs' }}
+      >
+        <MarkdownView onLocalFileLink={onLocalFileLink}>
+          {`![一寸简历头像](sandbox:/${imgPath})\n\n[下载 JPG](sandbox:/${imgPath})`}
+        </MarkdownView>
+      </ConversationProvider>
+    );
+
+    const renderedImg = screen.getByRole('img', { name: '一寸简历头像' });
+    expect(renderedImg).toHaveAttribute('src', imgPath);
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '下载 JPG' }));
+    expect(onLocalFileLink).toHaveBeenCalledWith(
+      imgPath,
+      expect.objectContaining({
+        filePath: imgPath,
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'resume.jpg' }));
+    expect(onLocalFileLink).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,6 +1,6 @@
 import { ipcBridge } from '@/common';
-import { joinPath } from '@/common/chat/chatLib';
 import { localFileRef } from '@/common/types/chatFile';
+import { resolveLocalImagePath } from '@/renderer/components/Markdown/markdownUtils';
 import { LoadingTwo } from '@icon-park/react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useConversationContextSafe } from '@renderer/hooks/context/ConversationContext';
@@ -23,29 +23,7 @@ const LocalImageView: React.FC<{
   // through unchanged — matching the previous default root of ''.
   const root = useConversationContextSafe()?.workspace ?? '';
 
-  const absolutePath = useMemo(() => {
-    const trimmed = src.trim();
-    if (!trimmed) return '';
-    // Markdown/index.tsx strips `file://`, turning `file:///C:/...` into `/C:/...`.
-    // Normalize `/C:/...` to `C:/...` before workspace-relative resolution.
-    const normalizedSrc = /^\/[A-Za-z]:[\\/]/.test(trimmed) ? trimmed.slice(1) : trimmed;
-    if (!root) return normalizedSrc;
-    const isWindowsRoot = /^[A-Za-z]:/.test(root);
-    if (normalizedSrc.startsWith('/') && !normalizedSrc.startsWith('//') && isWindowsRoot) {
-      return joinPath(root, normalizedSrc.replace(/^\/+/, ''));
-    }
-    if (
-      normalizedSrc.startsWith('http') ||
-      normalizedSrc.startsWith('data:') ||
-      normalizedSrc.startsWith('/') ||
-      normalizedSrc.startsWith('file:') ||
-      normalizedSrc.startsWith('\\') ||
-      /^[A-Za-z]:/.test(normalizedSrc)
-    ) {
-      return normalizedSrc;
-    }
-    return joinPath(root, normalizedSrc);
-  }, [src, root]);
+  const absolutePath = useMemo(() => resolveLocalImagePath(src, root || undefined), [src, root]);
 
   useEffect(() => {
     if (!absolutePath) {

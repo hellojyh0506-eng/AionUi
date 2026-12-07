@@ -49,12 +49,14 @@ export const SANITIZED_HTML_REHYPE_PLUGINS: ReactMarkdownOptions['rehypePlugins'
           ...(defaultSchema.protocols?.src || []),
           'data',
           'file',
+          'sandbox',
           // Allow Windows drive letter paths (e.g. C:\path\img.png) emitted in markdown images
           ...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''),
         ],
         href: [
           ...(defaultSchema.protocols?.href || []),
           'file',
+          'sandbox',
           // Allow Windows drive letter paths (e.g. C:/path) parsed as protocols
           ...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'.split(''),
         ],

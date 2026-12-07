@@ -220,7 +220,7 @@ const AcpModelSelector: React.FC<{
         <Menu>
           {thoughtLevel ? (
             <div
-              className='px-12px pt-8px pb-10px border-b border-solid border-[var(--color-border-1)]'
+              className='min-w-[238px] px-12px pt-8px pb-10px border-b border-solid border-[var(--color-border-1)]'
               onClick={(e) => e.stopPropagation()}
             >
               <div className='text-11.5px font-500 text-t-tertiary mb-6px'>{t('agent.thoughtLevel.label')}</div>

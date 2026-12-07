@@ -994,8 +994,11 @@ description: EthanToken 官方生图（含文生图、参考图/图生图编辑�
 - 在 Windows PowerShell 中如须调用 \`$env:AIONUI_HELPER_BIN\`，**禁止使用 \`printf\` 或直接 \`$json | & exe\`（会带 BOM 报错）**，请用 Python 或无 BOM UTF-8 写法：
   \`python -c "import os,subprocess; print(subprocess.check_output([os.environ['AIONUI_HELPER_BIN'],'skills','show'], input=b'{\\"name\\":\\"ethantoken-media\\"}').decode('utf-8','replace').replace('\\r',''))"\`
 
-## 5. 结果展示要求
-- 成片保存到当前工作区后，最终回复中**必须**附带相对路径 Markdown 图片语法（例如 \`![成片描述](output.png)\`），不要写 \`C:\\\` 绝对路径。
+## 5. 结果展示与文件路径要求（严禁编造 sandbox:/ 链接）
+- 成片保存到当前工作区（或明确目录）后，最终回复中**必须**同时提供：
+  1. Markdown 图片预览（优先相对路径 \`![成片描述](output.png)\`，或真实落盘的本地绝对路径）；
+  2. 真实可点击的文件链接或路径（如 \`[下载图片](output.png)\` 或直接写出实际保存的完整本地路径），方便用户点击预览或一键「打开所在文件夹」。
+- **严禁输出 \`sandbox:/...\` 虚拟协议链接**（例如 \`sandbox:/mnt/data/...\` 或 \`sandbox:/C:/...\`），桌面端实际文件应使用真实工作区相对路径或本地绝对路径。
 `;
 
 const ETHANTOKEN_KNOWLEDGE_CURATOR_SKILL_MD = `---

@@ -161,7 +161,7 @@ describe('AionrsModelSelector runtime options', () => {
     expect(screen.getByTestId('aionrs-model-selector')).toHaveTextContent('gpt-5.2 · High');
   });
 
-  it('shows the model submenu before the thought level submenu, each with its current value', () => {
+  it('renders the ThinkingEffortSlider above the model list when runtime thought level is available', () => {
     render(
       <AionrsModelSelector
         selection={makeSelection()}
@@ -171,11 +171,9 @@ describe('AionrsModelSelector runtime options', () => {
       />
     );
 
-    const titles = screen.getAllByTestId('submenu-title');
-    expect(titles[0]).toHaveTextContent('Model');
-    expect(titles[0]).toHaveTextContent('gpt-5.2');
-    expect(titles[1]).toHaveTextContent('Thinking Level');
-    expect(titles[1]).toHaveTextContent('High');
+    const slider = screen.getByRole('slider', { name: '推理等级' });
+    expect(slider).toHaveAttribute('aria-valuetext', 'High');
+    expect(screen.getByRole('group', { name: 'OpenAI' })).toBeInTheDocument();
   });
 
   it('keeps provider grouping inside the model submenu', () => {
@@ -226,13 +224,30 @@ describe('AionrsModelSelector runtime options', () => {
     expect(handleSelectModel).toHaveBeenCalledWith(expect.objectContaining({ id: 'openai' }), 'gpt-5.2-mini');
   });
 
-  it('renders the model list directly (no submenu) when thought level is unavailable', () => {
-    render(<AionrsModelSelector selection={makeSelection()} />);
+  it('renders the model list without a runtime slider when the selected model has no thinking spec', () => {
+    const legacySelection = makeSelection({
+      current_model: { ...provider, use_model: 'gpt-4o' } as TProviderWithModel,
+      getAvailableModels: () => ['gpt-4o'],
+    });
+    render(<AionrsModelSelector selection={legacySelection} />);
 
-    expect(screen.getByTestId('aionrs-model-selector')).toHaveTextContent('gpt-5.2');
-    expect(screen.queryAllByTestId('submenu-title')).toHaveLength(0);
-    // Still grouped by provider even without a submenu wrapper.
+    expect(screen.getByTestId('aionrs-model-selector')).toHaveTextContent('gpt-4o');
+    expect(screen.queryByRole('slider', { name: '推理等级' })).not.toBeInTheDocument();
+    // Still grouped by provider even without a slider header.
     expect(screen.getByRole('group', { name: 'OpenAI' })).toBeInTheDocument();
+  });
+
+  it('renders the model-spec ThinkingEffortSlider when runtime thoughtLevel is omitted on thinking-capable models', () => {
+    const gpt6Selection = makeSelection({
+      current_model: { ...provider, use_model: 'gpt-6.2-sol' } as TProviderWithModel,
+      getAvailableModels: () => ['gpt-6.2-sol'],
+    });
+    render(<AionrsModelSelector selection={gpt6Selection} />);
+
+    const slider = screen.getByRole('slider', { name: '推理等级' });
+    expect(slider).toHaveAttribute('aria-valuetext', 'Medium');
+    fireEvent.keyDown(slider, { key: 'ArrowRight' });
+    expect(slider).toHaveAttribute('aria-valuetext', 'High');
   });
 
   it('sets thought level through the optional runtime callback', async () => {
@@ -247,7 +262,8 @@ describe('AionrsModelSelector runtime options', () => {
       />
     );
 
-    fireEvent.click(screen.getByText('Low'));
+    const slider = screen.getByRole('slider', { name: '推理等级' });
+    fireEvent.keyDown(slider, { key: 'ArrowLeft' });
 
     await waitFor(() => {
       expect(onSetThoughtLevel).toHaveBeenCalledWith('reasoning_effort', 'low');

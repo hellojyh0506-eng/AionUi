@@ -145,7 +145,7 @@ describe('GuidModelSelector', () => {
     ).toHaveAttribute('data-tooltip-content', 'Use the default model currently configured by the CLI');
   });
 
-  it('splits ACP model and thought level into two submenus', () => {
+  it('renders ThinkingEffortSlider above the ACP model list and triggers onThoughtLevelSelect', () => {
     const setSelectedAcpModel = vi.fn();
     const onThoughtLevelSelect = vi.fn();
 
@@ -172,28 +172,21 @@ describe('GuidModelSelector', () => {
 
     expect(screen.getByText('gpt-5.3-codex · Medium')).toBeInTheDocument();
 
-    // First level: model submenu on top (shows current model), thought submenu below.
-    const titles = screen.getAllByTestId('submenu-title');
-    expect(titles[0]).toHaveTextContent('Model');
-    expect(titles[0]).toHaveTextContent('gpt-5.3-codex');
-    expect(titles[1]).toHaveTextContent('Thinking Level');
-    expect(titles[1]).toHaveTextContent('Medium');
-
-    // Second level: each submenu body holds the full option list.
-    const bodies = screen.getAllByTestId('submenu-body');
-    fireEvent.click(within(bodies[0]).getByText('gpt-5.4-codex'));
-    fireEvent.click(within(bodies[1]).getByText('High'));
-
-    expect(setSelectedAcpModel).toHaveBeenCalledWith('gpt-5.4-codex');
+    const slider = screen.getByRole('slider', { name: '推理等级' });
+    expect(slider).toHaveAttribute('aria-valuetext', 'Medium');
+    fireEvent.keyDown(slider, { key: 'ArrowRight' });
     expect(onThoughtLevelSelect).toHaveBeenCalledWith('high');
+
+    fireEvent.click(within(screen.getByTestId('guid-model-menu')).getByText('gpt-5.4-codex'));
+    expect(setSelectedAcpModel).toHaveBeenCalledWith('gpt-5.4-codex');
   });
 
-  it('does not add thought level options to the Aion CLI provider model menu', () => {
+  it('renders model-spec ThinkingEffortSlider in Aion CLI provider model menu without leaking ACP runtime prop', () => {
     render(
       <GuidModelSelector
         isGeminiMode
-        modelList={[{ id: 'openai', name: 'OpenAI', enabled: true, models: ['gpt-5.3-codex'] } as any]}
-        current_model={{ id: 'openai', name: 'OpenAI', models: ['gpt-5.3-codex'], use_model: 'gpt-5.3-codex' } as any}
+        modelList={[{ id: 'openai', name: 'OpenAI', enabled: true, models: ['gpt-6.2-sol'] } as any]}
+        current_model={{ id: 'openai', name: 'OpenAI', models: ['gpt-6.2-sol'], use_model: 'gpt-6.2-sol' } as any}
         setCurrentModel={vi.fn()}
         currentAcpCachedModelInfo={null}
         selectedAcpModel={null}
@@ -203,8 +196,10 @@ describe('GuidModelSelector', () => {
       />
     );
 
-    expect(screen.getAllByText('gpt-5.3-codex').length).toBeGreaterThan(0);
-    expect(screen.queryByText('Thinking Level')).not.toBeInTheDocument();
-    expect(screen.queryByText('Medium')).not.toBeInTheDocument();
+    expect(screen.getAllByText('gpt-6.2-sol').length).toBeGreaterThan(0);
+    const slider = screen.getByRole('slider', { name: '推理等级' });
+    expect(slider).toHaveAttribute('aria-valuetext', 'Medium');
+    fireEvent.keyDown(slider, { key: 'ArrowRight' });
+    expect(slider).toHaveAttribute('aria-valuetext', 'High');
   });
 });

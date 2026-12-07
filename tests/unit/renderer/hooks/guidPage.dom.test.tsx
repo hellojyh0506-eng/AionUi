@@ -277,6 +277,7 @@ vi.mock('swr', async () => {
 });
 
 import GuidPage from '@/renderer/pages/guid/GuidPage';
+import { clearPersistedGuidModelSelectionForTest } from '@/renderer/pages/guid/utils/persistedModelSelection';
 
 const guidInputCardProps = {
   input: 'Existing Guid draft\nCreate with /cron in AionUi',
@@ -302,6 +303,7 @@ const guidInputCardProps = {
 
 describe('GuidPage', () => {
   beforeEach(() => {
+    clearPersistedGuidModelSelectionForTest();
     locationMock.state = null;
     locationMock.key = 'guid-location';
     navigateMock.mockReset();

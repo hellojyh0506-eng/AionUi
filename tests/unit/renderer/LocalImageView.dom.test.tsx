@@ -90,4 +90,41 @@ describe('LocalImageView', () => {
     expect(getImageBase64Mock).not.toHaveBeenCalled();
     expect(readContentMock).not.toHaveBeenCalled();
   });
+
+  it('resolves sandbox:/ Windows and /mnt/data/ virtual image paths cleanly', async () => {
+    getImageBase64Mock.mockResolvedValue('data:image/jpeg;base64,SANDBOX_OK');
+
+    const { rerender } = render(
+      <ConversationProvider
+        value={{ conversation_id: 'c1', workspace: 'C:\\Users\\86137\\AppData\\Roaming\\AionUi\\aionui', type: 'aionrs' }}
+      >
+        <LocalImageView src='sandbox:/C:/Users/86137/AppData/Roaming/AionUi/aionui/resume.jpg' alt='证件照' />
+      </ConversationProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('img', { name: '证件照' })).toHaveAttribute('src', 'data:image/jpeg;base64,SANDBOX_OK');
+    });
+    expect(getImageBase64Mock).toHaveBeenCalledWith({
+      path: 'C:/Users/86137/AppData/Roaming/AionUi/aionui/resume.jpg',
+      workspace: 'C:\\Users\\86137\\AppData\\Roaming\\AionUi\\aionui',
+    });
+
+    getImageBase64Mock.mockClear();
+    rerender(
+      <ConversationProvider
+        value={{ conversation_id: 'c1', workspace: 'C:\\Users\\86137\\AppData\\Roaming\\AionUi\\aionui', type: 'aionrs' }}
+      >
+        <LocalImageView src='sandbox:/mnt/data/resume-1inch.jpg' alt='一寸照' />
+      </ConversationProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('img', { name: '一寸照' })).toHaveAttribute('src', 'data:image/jpeg;base64,SANDBOX_OK');
+    });
+    expect(getImageBase64Mock).toHaveBeenCalledWith({
+      path: 'C:\\Users\\86137\\AppData\\Roaming\\AionUi\\aionui\\resume-1inch.jpg',
+      workspace: 'C:\\Users\\86137\\AppData\\Roaming\\AionUi\\aionui',
+    });
+  });
 });

@@ -45,6 +45,7 @@ import { setCurrentProject } from '@/renderer/pages/conversation/explorer/curren
 import { setCurrentConversation } from '@/renderer/pages/conversation/explorer/currentConversationStore';
 import { getSnapshotConversationProjectId } from '@/renderer/pages/conversation/GroupedHistory/hooks/useConversationListSync';
 import { isBackendHttpError } from '@/common/adapter/httpBridge';
+import { persistAionrsModel } from '@/renderer/pages/guid/utils/persistedModelSelection';
 
 type Props = {
   team: TTeam;
@@ -84,6 +85,9 @@ const AionrsHeaderModelSelector: React.FC<{ conversation_id: string; initialMode
     async (_provider: IProvider, modelName: string) => {
       const selected = { ..._provider, use_model: modelName } as TProviderWithModel;
       const ok = await ipcBridge.conversation.update.invoke({ id: conversation_id, updates: { model: selected } });
+      if (ok && _provider.id && modelName) {
+        persistAionrsModel({ providerId: _provider.id, modelName });
+      }
       return Boolean(ok);
     },
     [conversation_id]

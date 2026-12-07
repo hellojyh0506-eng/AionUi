@@ -17,6 +17,7 @@ import { type TFunction } from 'i18next';
 import type { NavigateFunction } from 'react-router-dom';
 import { mutate as swrMutate } from 'swr';
 import { getConversationCreateErrorMessage } from '@/renderer/pages/conversation/utils/conversationCreateError';
+import { persistAionrsModel } from '../utils/persistedModelSelection';
 
 export type GuidSendDeps = {
   // Input state
@@ -212,6 +213,13 @@ export const useGuidSend = (deps: GuidSendDeps): GuidSendResult => {
         if (!conversation || !conversation.id) {
           Message.error(t('conversation.createFailed'));
           return;
+        }
+
+        if (current_model.id && current_model.use_model) {
+          persistAionrsModel(
+            { providerId: current_model.id, modelName: current_model.use_model },
+            assistantConversationId
+          );
         }
 
         if (isCustomWorkspace) {

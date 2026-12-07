@@ -36,6 +36,13 @@ import { useGuidSend } from './hooks/useGuidSend';
 import { useTypewriterPlaceholder } from './hooks/useTypewriterPlaceholder';
 import { ensureBackendMcpCatalog } from '@/renderer/hooks/mcp/catalog';
 import { resolveGuidAssistantDefaults } from './utils/assistantDefaults';
+import {
+  findProviderModelMatch,
+  persistAcpModel,
+  persistAionrsModel,
+  readPersistedAcpModel,
+  readPersistedAionrsModel,
+} from './utils/persistedModelSelection';
 import SpeechInputButton from '@/renderer/components/chat/SpeechInputButton';
 import { chatFileRefPath, uploadFileRef } from '@/common/types/chatFile';
 import { useOpenFileSelector } from '@/renderer/hooks/file/useOpenFileSelector';
@@ -453,9 +460,15 @@ const GuidPage: React.FC = () => {
       const effectiveBackend = agentSelection.selectedAssistantBackend;
       const shouldApplyDefaultModel = manualModelSelectionAssistantRef.current !== selectedAssistantId;
       const shouldApplyDefaultThoughtLevel = manualThoughtLevelSelectionAssistantRef.current !== selectedAssistantId;
+      const isFixedModel = selectedAssistantDetail.defaults.model.mode === 'fixed' && Boolean(resolvedDefaults.modelId);
 
       if (shouldApplyDefaultModel && effectiveBackend === 'aionrs') {
-        if (resolvedDefaults.modelId) {
+        const persistedMatch = !isFixedModel
+          ? findProviderModelMatch(modelSelection.modelList, readPersistedAionrsModel(selectedAssistantId))
+          : null;
+        if (persistedMatch) {
+          await modelSelection.setCurrentModel(persistedMatch, { persistPreference: false });
+        } else if (resolvedDefaults.modelId) {
           const matchedProvider = modelSelection.modelList.find((provider) =>
             provider.models.includes(resolvedDefaults.modelId!)
           );
@@ -471,16 +484,21 @@ const GuidPage: React.FC = () => {
         } else {
           await modelSelection.resetCurrentModel({ persistPreference: false });
         }
-      } else if (shouldApplyDefaultModel && resolvedDefaults.modelId) {
-        const availableModelIds = new Set(agentSelection.currentAcpCachedModelInfo?.available_models.map((m) => m.id));
-        agentSelection.setSelectedAcpModel(
-          availableModelIds.size === 0 || availableModelIds.has(resolvedDefaults.modelId)
-            ? resolvedDefaults.modelId
-            : null,
-          { persistPreference: false }
-        );
       } else if (shouldApplyDefaultModel) {
-        agentSelection.setSelectedAcpModel(null, { persistPreference: false });
+        const availableModelIds = new Set(agentSelection.currentAcpCachedModelInfo?.available_models.map((m) => m.id));
+        const persistedAcpModel = !isFixedModel ? readPersistedAcpModel(selectedAssistantId) : null;
+        if (persistedAcpModel && (availableModelIds.size === 0 || availableModelIds.has(persistedAcpModel))) {
+          agentSelection.setSelectedAcpModel(persistedAcpModel, { persistPreference: false });
+        } else if (resolvedDefaults.modelId) {
+          agentSelection.setSelectedAcpModel(
+            availableModelIds.size === 0 || availableModelIds.has(resolvedDefaults.modelId)
+              ? resolvedDefaults.modelId
+              : null,
+            { persistPreference: false }
+          );
+        } else {
+          agentSelection.setSelectedAcpModel(null, { persistPreference: false });
+        }
       }
 
       if (resolvedDefaults.permissionMode) {
@@ -592,7 +610,23 @@ const GuidPage: React.FC = () => {
   const setGuidSelectedAcpModel = useCallback(
     (model: React.SetStateAction<string | null>) => {
       manualModelSelectionAssistantRef.current = selectedAssistantId;
-      agentSelection.setSelectedAcpModel(model, { persistPreference: !hasSelectedAssistant });
+      if (typeof model !== 'function') {
+        if (selectedAssistantId) {
+          persistAcpModel(selectedAssistantId, model);
+        }
+        agentSelection.setSelectedAcpModel(model, { persistPreference: !hasSelectedAssistant });
+        return;
+      }
+      agentSelection.setSelectedAcpModel(
+        (prev) => {
+          const next = model(prev);
+          if (selectedAssistantId) {
+            persistAcpModel(selectedAssistantId, next);
+          }
+          return next;
+        },
+        { persistPreference: !hasSelectedAssistant }
+      );
     },
     [agentSelection, hasSelectedAssistant, selectedAssistantId]
   );
@@ -606,9 +640,12 @@ const GuidPage: React.FC = () => {
   const setGuidCurrentModel = useCallback(
     (model: TProviderWithModel) => {
       manualModelSelectionAssistantRef.current = selectedAssistantId;
-      return modelSelection.setCurrentModel(model, { persistPreference: !hasSelectedAssistant });
+      if (model.id && model.use_model) {
+        persistAionrsModel({ providerId: model.id, modelName: model.use_model }, selectedAssistantId);
+      }
+      return modelSelection.setCurrentModel(model, { persistPreference: true });
     },
-    [hasSelectedAssistant, modelSelection, selectedAssistantId]
+    [modelSelection, selectedAssistantId]
   );
 
   // Reset guid-local UI state before paint so same-route navigations do not

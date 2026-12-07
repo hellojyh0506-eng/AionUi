@@ -8,6 +8,7 @@ import type { IProvider, TProviderWithModel } from '@/common/config/storage';
 import { useGoogleAuthModels } from '@/renderer/hooks/agent/useGoogleAuthModels';
 import { useProvidersQuery } from '@/renderer/hooks/agent/useModelProviderList';
 import { hasAvailableModels } from '../utils/modelUtils';
+import { findProviderModelMatch, persistAionrsModel, readPersistedAionrsModel } from '../utils/persistedModelSelection';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 /**
@@ -65,9 +66,12 @@ export const useGuidModelSelection = (agentKey: ProviderAgentKey = 'aionrs'): Gu
   const selectedModelKeyRef = useRef<string | null>(null);
 
   const setCurrentModel = useCallback(
-    async (model_info: TProviderWithModel, _options?: { persistPreference?: boolean }) => {
+    async (model_info: TProviderWithModel, options?: { persistPreference?: boolean }) => {
       selectedModelKeyRef.current = buildModelKey(model_info.id, model_info.use_model);
       _setCurrentModel(model_info);
+      if (options?.persistPreference !== false && model_info.id && model_info.use_model) {
+        persistAionrsModel({ providerId: model_info.id, modelName: model_info.use_model });
+      }
     },
     []
   );
@@ -75,6 +79,12 @@ export const useGuidModelSelection = (agentKey: ProviderAgentKey = 'aionrs'): Gu
   const resetCurrentModel = useCallback(
     async (options?: { persistPreference?: boolean }) => {
       if (!modelList || modelList.length === 0) {
+        return;
+      }
+
+      const persistedMatch = findProviderModelMatch(modelList, readPersistedAionrsModel());
+      if (persistedMatch) {
+        await setCurrentModel(persistedMatch, { persistPreference: false });
         return;
       }
 

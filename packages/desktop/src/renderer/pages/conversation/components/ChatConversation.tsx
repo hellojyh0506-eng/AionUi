@@ -38,6 +38,7 @@ import { resolveConversationBackend } from '../utils/conversationAssistantIdenti
 import LegacyReadOnlyConversation from '../platforms/legacy/LegacyReadOnlyConversation';
 import SingleChatEmptyState from './SingleChatEmptyState';
 import { useActiveLease } from '../hooks/useActiveLease';
+import { persistAionrsModel } from '@/renderer/pages/guid/utils/persistedModelSelection';
 // import SkillRuleGenerator from './components/SkillRuleGenerator'; // Temporarily hidden
 
 const configErrorMessageKey = (error: unknown) => {
@@ -151,6 +152,8 @@ const AionrsConversationPanel: React.FC<{ conversation: AionrsConversation; slid
   sliderTitle,
 }) => {
   const runtimeView = useConversationRuntimeView(conversation.id);
+  const { info: presetAssistantInfo } = usePresetAssistantInfo(conversation);
+  const aionrsAssistantId = presetAssistantInfo?.assistantId;
   const onSelectModel = useCallback(
     async (_provider: IProvider, modelName: string) => {
       const selected = { ..._provider, use_model: modelName } as TProviderWithModel;
@@ -163,9 +166,12 @@ const AionrsConversationPanel: React.FC<{ conversation: AionrsConversation; slid
         runtimeView.markStopAcknowledged(runtimeView.activeTurnId, result.runtime);
       }
       const ok = await ipcBridge.conversation.update.invoke({ id: conversation.id, updates: { model: selected } });
+      if (ok && _provider.id && modelName) {
+        persistAionrsModel({ providerId: _provider.id, modelName }, aionrsAssistantId);
+      }
       return Boolean(ok);
     },
-    [conversation.id, runtimeView]
+    [aionrsAssistantId, conversation.id, runtimeView]
   );
 
   const modelSelection = useAionrsModelSelection({
@@ -177,8 +183,6 @@ const AionrsConversationPanel: React.FC<{ conversation: AionrsConversation; slid
   // not double up or reserve an empty column.
   const workspaceEnabled = Boolean(conversation.extra?.workspace) && !conversation.project_id;
   const cronJobId = resolveCronJobId(conversation.extra);
-  const { info: presetAssistantInfo } = usePresetAssistantInfo(conversation);
-  const aionrsAssistantId = presetAssistantInfo?.assistantId;
   const layout = useLayoutContext();
   // Mobile: model selection moved into the sendbox `+` action sheet to free up
   // header space; the dropdown stays available on desktop and tablets ≥768px.

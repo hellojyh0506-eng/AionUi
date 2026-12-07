@@ -18,6 +18,7 @@ import {
   type MotionState,
   normalizeThinkingOptions,
   particleCountFor,
+  pickWidestThinkingLabel,
   resolveModelThinkingSpec,
   setModelThinkingLevel,
   type ThinkingOptionItem,
@@ -264,6 +265,7 @@ export const ThinkingEffortSlider: React.FC<ThinkingEffortSliderProps> = ({
   }
 
   const shownOption = normalizedOptions[previewIndex] ?? normalizedOptions[0];
+  const widestLabel = useMemo(() => pickWidestThinkingLabel(normalizedOptions), [normalizedOptions]);
   const offState = isOffOption(shownOption);
   const energy = offState ? 0 : energyFor(renderPct);
   const energyOn = energy > 0;
@@ -281,8 +283,12 @@ export const ThinkingEffortSlider: React.FC<ThinkingEffortSliderProps> = ({
       {showHeader && (
         <div className='ces-header'>
           <span className='ces-header__title'>推理等级</span>
-          <span className='ces-header__value' style={labelColor ? { color: labelColor } : undefined}>
-            {shownOption?.label}
+          <span
+            className='ces-header__value'
+            data-max-label={widestLabel}
+            style={labelColor ? { color: labelColor } : undefined}
+          >
+            <span className='ces-header__value-text'>{shownOption?.label}</span>
           </span>
         </div>
       )}
@@ -371,6 +377,16 @@ export const ThinkingEffortTrigger: React.FC<ThinkingEffortTriggerProps> = ({
 
   const isNativeRuntime = Boolean(runtimeOption && runtimeOption.options.length > 0);
   const modelSpec = useMemo(() => (isNativeRuntime ? null : resolveModelThinkingSpec(modelName)), [isNativeRuntime, modelName]);
+  const activeOptions = useMemo(
+    () =>
+      isNativeRuntime
+        ? normalizeThinkingOptions(runtimeOption!.options)
+        : modelSpec
+          ? modelSpec.options
+          : null,
+    [isNativeRuntime, modelSpec, runtimeOption]
+  );
+  const widestLabel = useMemo(() => (activeOptions ? pickWidestThinkingLabel(activeOptions) : ''), [activeOptions]);
 
   useEffect(() => {
     hydrateThinkingEffortGateway();
@@ -379,12 +395,6 @@ export const ThinkingEffortTrigger: React.FC<ThinkingEffortTriggerProps> = ({
   if (!prefs.enabled) {
     return null;
   }
-
-  const activeOptions = isNativeRuntime
-    ? normalizeThinkingOptions(runtimeOption!.options)
-    : modelSpec
-      ? modelSpec.options
-      : null;
 
   // Hide completely when the current model/agent has no thinking capability!
   if (!activeOptions || activeOptions.length === 0) {
@@ -438,9 +448,15 @@ export const ThinkingEffortTrigger: React.FC<ThinkingEffortTriggerProps> = ({
         className='sendbox-model-btn !h-28px !px-10px text-12px'
       >
         <span className='flex items-center gap-5px'>
-          <Brain theme='outline' size='13' />
-          <span style={seatColor ? { color: seatColor, fontWeight: 500 } : undefined}>{activeOption.label}</span>
-          <Down theme='outline' size={11} />
+          <Brain theme='outline' size='13' className='shrink-0' />
+          <span
+            className='thinking-effort-trigger-label'
+            data-max-label={widestLabel}
+            style={seatColor ? { color: seatColor } : undefined}
+          >
+            <span className='thinking-effort-trigger-label__text'>{activeOption.label}</span>
+          </span>
+          <Down theme='outline' size={11} className='shrink-0' />
         </span>
       </Button>
     </Popover>

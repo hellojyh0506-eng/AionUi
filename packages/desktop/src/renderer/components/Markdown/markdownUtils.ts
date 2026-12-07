@@ -35,12 +35,33 @@ export const logicRender = <T, F>(condition: boolean, trueComponent: T, falseCom
   return condition ? trueComponent : (falseComponent as F);
 };
 
-const safeDecodeURIComponent = (value: string): string => {
+export const safeDecodeURIComponent = (value: string): string => {
   try {
     return decodeURIComponent(value);
   } catch {
     return value;
   }
+};
+
+/**
+ * Strip OpenAI-style `sandbox:` URL prefixes while preserving Windows drive
+ * letters (`sandbox:/C:/...` -> `C:/...`), POSIX system paths
+ * (`sandbox:/Users/...` -> `/Users/...`), and workspace-relative filenames
+ * (`sandbox:/resume.jpg` -> `resume.jpg`).
+ */
+export const stripSandboxProtocol = (value: string): string => {
+  if (!/^sandbox:/i.test(value)) return value;
+  const rest = value.replace(/^sandbox:(?:\/\/)?/i, '');
+  if (/^\/+[A-Za-z]:[\\/]/.test(rest)) {
+    return rest.replace(/^\/+/, '');
+  }
+  if (/^[A-Za-z]:[\\/]/.test(rest)) {
+    return rest;
+  }
+  if (/^\/+(?:Users|home|tmp|private|var|mnt|Volumes)\//.test(rest)) {
+    return `/${rest.replace(/^\/+/, '')}`;
+  }
+  return rest.replace(/^\/+/, '');
 };
 
 export type LocalFileLinkReference = {
@@ -112,6 +133,19 @@ const normalizeFilePath = (path: string): string => {
 
 const normalizeLocalFileHrefToPath = (href: string): LocalFilePathCandidate | null => {
   if (/^https?:\/\//i.test(href)) return null;
+
+  if (/^sandbox:/i.test(href)) {
+    const stripped = stripSandboxProtocol(href);
+    const candidate = splitHashLocation(stripped);
+    const path = candidate.filePath;
+    if (/^[A-Za-z]:[\\/]/.test(path)) {
+      return { ...candidate, filePath: path };
+    }
+    if (/^\/(Users|home|tmp|private|var|mnt|Volumes)\//.test(path)) {
+      return candidate;
+    }
+    return null;
+  }
 
   if (/^file:/i.test(href)) {
     try {
@@ -336,7 +370,13 @@ export const resolveWorkspaceRelativeCandidate = (
   workspace?: string
 ): LocalFileLinkReference | null => {
   if (!workspace) return null;
-  const trimmed = rawText.trim();
+  let trimmed = rawText.trim();
+  if (/^sandbox:/i.test(trimmed)) {
+    trimmed = stripSandboxProtocol(trimmed);
+    if (/^[A-Za-z]:/.test(workspace) && /^\/+mnt\/data\//i.test(trimmed)) {
+      trimmed = trimmed.replace(/^\/+mnt\/data\/+/i, '');
+    }
+  }
   if (!trimmed || trimmed.length > 512 || isShellCommandText(trimmed)) {
     return null;
   }
@@ -371,6 +411,38 @@ export const resolveWorkspaceRelativeCandidate = (
     ...(column != null ? { column } : {}),
     ...(endLine != null ? { endLine } : {}),
   };
+};
+
+/**
+ * Resolve a local image `src` (including `file:///`, `sandbox:/`, Windows drive
+ * paths, or workspace-relative paths) into a normalized local path suitable for
+ * `/api/fs/image-base64` and `LocalFileLink`.
+ */
+export const resolveLocalImagePath = (rawSrc: string, workspace?: string): string => {
+  const trimmed = stripSandboxProtocol(rawSrc.trim().replace(/^file:\/\//i, ''));
+  if (!trimmed) return '';
+
+  const normalizedSrc = /^\/[A-Za-z]:[\\/]/.test(trimmed) ? trimmed.slice(1) : trimmed;
+  if (!workspace) return normalizedSrc;
+
+  const isWindowsRoot = /^[A-Za-z]:/.test(workspace);
+  if (isWindowsRoot && /^\/+mnt\/data\//i.test(normalizedSrc)) {
+    return joinWorkspacePath(workspace, normalizedSrc.replace(/^\/+mnt\/data\/+/i, ''));
+  }
+  if (normalizedSrc.startsWith('/') && !normalizedSrc.startsWith('//') && isWindowsRoot) {
+    return joinWorkspacePath(workspace, normalizedSrc.replace(/^\/+/, ''));
+  }
+  if (
+    normalizedSrc.startsWith('http') ||
+    normalizedSrc.startsWith('data:') ||
+    normalizedSrc.startsWith('/') ||
+    normalizedSrc.startsWith('file:') ||
+    normalizedSrc.startsWith('\\') ||
+    /^[A-Za-z]:/.test(normalizedSrc)
+  ) {
+    return normalizedSrc;
+  }
+  return joinWorkspacePath(workspace, normalizedSrc);
 };
 
 /**

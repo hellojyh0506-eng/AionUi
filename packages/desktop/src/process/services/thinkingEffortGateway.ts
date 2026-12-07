@@ -95,7 +95,7 @@ export function modelSupportsNoneEffort(modelName?: string | null): boolean {
   if (/^grok-(?:4|3-mini)/.test(modelKey)) {
     return false;
   }
-  if (/claude-(?:opus-4-[78]|sonnet-5|fable-5)/.test(modelKey)) {
+  if (/claude-(?:opus-4-[78]|opus-5|sonnet-5|fable-5)/.test(modelKey)) {
     return false;
   }
   return true;

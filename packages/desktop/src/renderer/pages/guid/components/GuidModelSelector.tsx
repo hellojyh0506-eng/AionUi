@@ -21,6 +21,13 @@ import {
   type RuntimeSelectorModelGroup,
 } from '@/renderer/components/agent/runtimeSelectorOptions';
 import { ThinkingEffortSlider } from '@/renderer/components/agent/ThinkingEffortSlider';
+import {
+  getModelThinkingLevel,
+  hydrateThinkingEffortGateway,
+  resolveModelThinkingSpec,
+  setModelThinkingLevel,
+  useThinkingSliderPreferences,
+} from '@/renderer/utils/thinkingEffort';
 
 type GuidModelSelectorProps = {
   // Gemini model state
@@ -54,6 +61,16 @@ const GuidModelSelector: React.FC<GuidModelSelectorProps> = ({
   const { t } = useTranslation();
   const navigate = useNavigate();
   const defaultModelLabel = t('common.defaultModel');
+  const thinkingPrefs = useThinkingSliderPreferences();
+
+  React.useEffect(() => {
+    hydrateThinkingEffortGateway();
+  }, []);
+
+  const aionrsThinkingSpec = React.useMemo(
+    () => (isGeminiMode ? resolveModelThinkingSpec(current_model?.use_model) : null),
+    [isGeminiMode, current_model?.use_model]
+  );
 
   // 过滤掉被禁用的 provider
   const enabledModelList = React.useMemo(() => {
@@ -137,11 +154,32 @@ const GuidModelSelector: React.FC<GuidModelSelectorProps> = ({
       </Menu.Item>
     );
 
+    const aionrsThinkingHeader =
+      thinkingPrefs.enabled && aionrsThinkingSpec && current_model?.use_model ? (
+        <div
+          key='thinking-effort'
+          className='min-w-[238px] px-12px pt-8px pb-10px border-b border-solid border-[var(--color-border-1)]'
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className='text-11.5px font-500 text-t-tertiary mb-6px'>{t('agent.thoughtLevel.label')}</div>
+          <ThinkingEffortSlider
+            options={aionrsThinkingSpec.options}
+            value={getModelThinkingLevel(thinkingPrefs, current_model.use_model, aionrsThinkingSpec)}
+            onChange={(val) => {
+              if (current_model?.use_model) {
+                setModelThinkingLevel(current_model.use_model, val);
+              }
+            }}
+          />
+        </div>
+      ) : null;
+
     return (
       <Dropdown
-        trigger='hover'
+        trigger='click'
         droplist={
           <Menu selectedKeys={currentProviderModelId ? [currentProviderModelId] : []}>
+            {aionrsThinkingHeader}
             {providerModelGroups.length === 0
               ? [
                   <Menu.Item
@@ -207,7 +245,7 @@ const GuidModelSelector: React.FC<GuidModelSelectorProps> = ({
             <Menu selectedKeys={selectedAcpModel ? [selectedAcpModel] : []}>
               {normalizedThoughtLevelOption ? (
                 <div
-                  className='px-12px pt-8px pb-10px border-b border-solid border-[var(--color-border-1)]'
+                  className='min-w-[238px] px-12px pt-8px pb-10px border-b border-solid border-[var(--color-border-1)]'
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className='text-11.5px font-500 text-t-tertiary mb-6px'>{t('agent.thoughtLevel.label')}</div>

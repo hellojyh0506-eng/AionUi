@@ -12,13 +12,20 @@ import {
   type RuntimeSelectorModelGroup,
 } from '@/renderer/components/agent/runtimeSelectorOptions';
 import { ThinkingEffortSlider } from '@/renderer/components/agent/ThinkingEffortSlider';
+import {
+  getModelThinkingLevel,
+  hydrateThinkingEffortGateway,
+  resolveModelThinkingSpec,
+  setModelThinkingLevel,
+  useThinkingSliderPreferences,
+} from '@/renderer/utils/thinkingEffort';
 import { usePreviewContext } from '@/renderer/pages/conversation/Preview';
 import { useLayoutContext } from '@/renderer/hooks/context/LayoutContext';
 import { getModelDisplayLabel } from '@/renderer/utils/model/agentLogo';
 import { iconColors } from '@/renderer/styles/colors';
 import { Button, Dropdown, Menu, Tooltip } from '@arco-design/web-react';
 import { Brain, Down } from '@icon-park/react';
-import React from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import classNames from 'classnames';
 
@@ -41,6 +48,16 @@ const AionrsModelSelector: React.FC<{
   const defaultModelLabel = t('common.defaultModel');
 
   const current_model = selection?.current_model;
+  const thinkingPrefs = useThinkingSliderPreferences();
+
+  useEffect(() => {
+    hydrateThinkingEffortGateway();
+  }, []);
+
+  const modelSpec = useMemo(
+    () => (!thoughtLevel ? resolveModelThinkingSpec(current_model?.use_model) : null),
+    [thoughtLevel, current_model?.use_model]
+  );
 
   const renderLogo = () => <Brain theme='outline' size='14' fill={iconColors.secondary} className='shrink-0' />;
 
@@ -107,6 +124,24 @@ const AionrsModelSelector: React.FC<{
     <RuntimeSelectorModelList groups={modelGroups} currentModelId={currentCompositeId} onSelect={handleModelSelect} />
   );
 
+  const sliderConfig = thoughtLevel
+    ? {
+        options: thoughtLevel.options,
+        value: thoughtLevel.currentValue || thoughtLevel.options[0]?.value || 'auto',
+        onChange: handleThoughtLevelSelect,
+      }
+    : thinkingPrefs.enabled && modelSpec && current_model?.use_model
+      ? {
+          options: modelSpec.options,
+          value: getModelThinkingLevel(thinkingPrefs, current_model.use_model, modelSpec),
+          onChange: (nextVal: string) => {
+            if (current_model?.use_model) {
+              setModelThinkingLevel(current_model.use_model, nextVal);
+            }
+          },
+        }
+      : null;
+
   return (
     <Dropdown
       trigger='click'
@@ -115,16 +150,16 @@ const AionrsModelSelector: React.FC<{
       {...(isMobileHeaderCompact ? { getPopupContainer: () => document.body } : {})}
       droplist={
         <Menu>
-          {thoughtLevel ? (
+          {sliderConfig ? (
             <div
-              className='px-12px pt-8px pb-10px border-b border-solid border-[var(--color-border-1)]'
+              className='min-w-[238px] px-12px pt-8px pb-10px border-b border-solid border-[var(--color-border-1)]'
               onClick={(e) => e.stopPropagation()}
             >
               <div className='text-11.5px font-500 text-t-tertiary mb-6px'>{t('agent.thoughtLevel.label')}</div>
               <ThinkingEffortSlider
-                options={thoughtLevel.options}
-                value={thoughtLevel.currentValue || thoughtLevel.options[0]?.value || 'auto'}
-                onChange={handleThoughtLevelSelect}
+                options={sliderConfig.options}
+                value={sliderConfig.value}
+                onChange={sliderConfig.onChange}
               />
             </div>
           ) : null}

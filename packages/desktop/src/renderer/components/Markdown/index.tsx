@@ -30,7 +30,10 @@ import { DEFAULT_REHYPE_PLUGINS, MARKDOWN_REMARK_PLUGINS, MarkdownTable, Markdow
 import {
   resolveLocalFileLinkPath,
   resolveLocalFileLinkReference,
+  resolveLocalImagePath,
   resolveWorkspaceRelativeCandidate,
+  safeDecodeURIComponent,
+  stripSandboxProtocol,
 } from './markdownUtils';
 import type { LocalFileLinkReference } from './markdownUtils';
 
@@ -70,6 +73,68 @@ const WorkspaceRelativeAnchor: React.FC<{
   }
 
   return <a {...anchorProps} href={anchorProps.href} target='_blank' rel='noreferrer' onClick={onAnchorClick} />;
+};
+
+const MarkdownLocalImage: React.FC<{
+  src: string;
+  alt: string;
+  className?: string;
+  workspace?: string;
+  onLocalFileLink?: (path: string, reference?: LocalFileLinkReference) => void | Promise<void>;
+}> = ({ src, alt, className, workspace, onLocalFileLink }) => {
+  const decodedSrc = safeDecodeURIComponent(src);
+  const directPath = useMemo(() => resolveLocalImagePath(decodedSrc, workspace), [decodedSrc, workspace]);
+  const [resolvedRef, setResolvedRef] = useState<LocalFileLinkReference | null>(null);
+
+  const shouldProbeWorkspace = useMemo(() => {
+    if (!onLocalFileLink || !workspace || !decodedSrc.trim()) return false;
+    return Boolean(resolveWorkspaceRelativeCandidate(stripSandboxProtocol(decodedSrc), workspace));
+  }, [decodedSrc, onLocalFileLink, workspace]);
+
+  useEffect(() => {
+    if (!shouldProbeWorkspace || !workspace) {
+      setResolvedRef(null);
+      return;
+    }
+    let cancelled = false;
+    void resolveWorkspaceFileByCandidate(stripSandboxProtocol(decodedSrc), workspace).then((match) => {
+      if (!cancelled) {
+        setResolvedRef(match);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [decodedSrc, shouldProbeWorkspace, workspace]);
+
+  if (!decodedSrc.trim() || !onLocalFileLink) {
+    return <LocalImageView src={decodedSrc} alt={alt} className={className} />;
+  }
+
+  const effectivePath = resolvedRef?.filePath ?? directPath;
+  const reference: LocalFileLinkReference = resolvedRef ?? {
+    filePath: effectivePath,
+    rawReference: effectivePath,
+  };
+  const fileName = effectivePath.split(/[\\/]/).pop() || effectivePath;
+
+  return (
+    <span className='markdown-inline-image-card'>
+      <button
+        type='button'
+        className='markdown-inline-image-preview'
+        aria-label={alt || fileName}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void onLocalFileLink(effectivePath, reference);
+        }}
+      >
+        <LocalImageView src={effectivePath} alt={alt} className={className} />
+      </button>
+      <LocalFileLink reference={reference} onOpen={onLocalFileLink} />
+    </span>
+  );
 };
 
 type MarkdownViewProps = {
@@ -141,6 +206,23 @@ const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
         a: ({ node: _node, ...rest }: Record<string, unknown>) => {
           const anchorProps = rest as React.AnchorHTMLAttributes<HTMLAnchorElement>;
           const rawHref = typeof anchorProps.href === 'string' ? anchorProps.href : '';
+          if (
+            onLocalFileLink &&
+            workspace &&
+            /^[A-Za-z]:/.test(workspace) &&
+            /^sandbox:\/+mnt\/data\//i.test(rawHref) &&
+            resolveWorkspaceRelativeCandidate(rawHref, workspace)
+          ) {
+            return (
+              <WorkspaceRelativeAnchor
+                rawHref={rawHref}
+                workspace={workspace}
+                onOpen={onLocalFileLink}
+                anchorProps={anchorProps}
+                onAnchorClick={handleLinkClick}
+              />
+            );
+          }
           const localFileReference = resolveLocalFileLinkReference(rawHref);
           if (localFileReference) {
             return (
@@ -169,8 +251,15 @@ const MarkdownView: React.FC<MarkdownViewProps> = React.memo(
         img: ({ node: _node, ...rest }: Record<string, unknown>) => {
           const imgProps = rest as React.ImgHTMLAttributes<HTMLImageElement>;
           if (isLocalFilePath(imgProps.src || '')) {
-            const src = decodeURIComponent(imgProps.src || '');
-            return <LocalImageView src={src} alt={imgProps.alt || ''} className={imgProps.className} />;
+            return (
+              <MarkdownLocalImage
+                src={imgProps.src || ''}
+                alt={imgProps.alt || ''}
+                className={imgProps.className}
+                workspace={workspace}
+                onLocalFileLink={onLocalFileLink}
+              />
+            );
           }
           return <img {...imgProps} alt={imgProps.alt || ''} />;
         },

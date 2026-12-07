@@ -335,8 +335,8 @@ export function resolveModelThinkingSpec(modelName?: string | null): ModelThinki
     return { options: makeOptions(['off', 'low', 'medium', 'high']), defaultValue: 'medium' };
   }
 
-  // Claude Opus 4.7/4.8, Sonnet 5, Fable 5: Low / Medium / High / Extra High / Max
-  if (/claude-(?:opus-4-[78]|sonnet-5|fable-5)/.test(m)) {
+  // Claude Opus 4.7/4.8/5, Sonnet 5, Fable 5: Low / Medium / High / Extra High / Max
+  if (/claude-(?:opus-4-[78]|opus-5|sonnet-5|fable-5)/.test(m)) {
     return { options: makeOptions(['low', 'medium', 'high', 'xhigh', 'max']), defaultValue: 'medium' };
   }
 
@@ -362,6 +362,40 @@ export function normalizeThinkingOptions(options: ThinkingOptionItem[]): Thinkin
       description: item.description,
     };
   });
+}
+
+function estimateLabelVisualWidth(label: string): number {
+  let width = 0;
+  for (const ch of label) {
+    if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch)) {
+      width += 2.0;
+    } else if (/[MWm]/.test(ch)) {
+      width += 1.35;
+    } else if (/[ilIftjr.,\s]/.test(ch)) {
+      width += 0.55;
+    } else {
+      width += 1.0;
+    }
+  }
+  return width;
+}
+
+/**
+ * Picks the visually widest label among thinking options so the slider header
+ * and trigger pill reserve stable width via CSS without layout jitter.
+ */
+export function pickWidestThinkingLabel(options: ThinkingOptionItem[]): string {
+  let best = '';
+  let bestWidth = -1;
+  for (const item of options) {
+    const label = item.label || item.value || '';
+    const w = estimateLabelVisualWidth(label);
+    if (w > bestWidth) {
+      bestWidth = w;
+      best = label;
+    }
+  }
+  return best;
 }
 
 // =============================================================================

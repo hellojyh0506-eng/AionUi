@@ -16,6 +16,7 @@ import {
   motionSettled,
   motionStep,
   normalizeThinkingOptions,
+  pickWidestThinkingLabel,
   resolveModelThinkingSpec,
   setModelThinkingLevel,
   setThinkingSliderAnimationMode,
@@ -43,6 +44,9 @@ describe('thinkingEffort real model specs and dsh-codex-effort-slider physics', 
 
     const claude5 = resolveModelThinkingSpec('claude-sonnet-5-5');
     expect(claude5?.options.map((o) => o.value)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+
+    const claudeOpus5 = resolveModelThinkingSpec('claude-opus-5-5');
+    expect(claudeOpus5?.options.map((o) => o.value)).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
 
     expect(resolveModelThinkingSpec('gpt-image-2.6')).toBeNull();
     expect(resolveModelThinkingSpec('gemini-3.1-flash-image')).toBeNull();
@@ -92,6 +96,9 @@ describe('thinkingEffort real model specs and dsh-codex-effort-slider physics', 
     }
 
     expect(normalizeThinkingOptions([{ value: 'xhigh', label: 'xhigh' }])[0].label).toBe('Extra High');
+    expect(pickWidestThinkingLabel(resolveModelThinkingSpec('deepseek-v4.1-flash')!.options)).toBe('High');
+    expect(pickWidestThinkingLabel(resolveModelThinkingSpec('gpt-6.2-sol')!.options)).toBe('Extra High');
+    expect(pickWidestThinkingLabel([])).toBe('');
   });
 
   it('converges without overshoot in both fast and smooth motion solvers', () => {
