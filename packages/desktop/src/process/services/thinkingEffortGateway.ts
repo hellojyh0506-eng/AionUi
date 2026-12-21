@@ -416,6 +416,23 @@ function hasThinkingFields(body: Record<string, unknown>): boolean {
   );
 }
 
+/**
+ * Returns true when the caller explicitly opted out of reasoning (`reasoning_effort: "none" | "off"`
+ * or `reasoning.effort: "none" | "off"`), which internal utility calls like Autocompact send so
+ * context summarization stays fast and cheap instead of inheriting the user's `high`/`xhigh` chat slider.
+ */
+export function isExplicitReasoningOptOut(body: Record<string, unknown>): boolean {
+  if (typeof body.reasoning_effort === 'string') {
+    const val = body.reasoning_effort.trim().toLowerCase();
+    if (val === 'none' || val === 'off') return true;
+  }
+  if (isPlainObject(body.reasoning) && typeof body.reasoning.effort === 'string') {
+    const val = body.reasoning.effort.trim().toLowerCase();
+    if (val === 'none' || val === 'off') return true;
+  }
+  return false;
+}
+
 function derivePolicyFromReasoningError(
   errorText: string,
   sentJson: Record<string, unknown>,
@@ -646,6 +663,11 @@ export class ThinkingEffortGateway {
     const server = http.createServer((req, res) => {
       void this.handleHttpRequest(req, res);
     });
+    // Long-running High/xhigh reasoning and Autocompact streams routinely exceed Node's
+    // 300s default `requestTimeout`, which otherwise resets the socket mid-stream.
+    server.requestTimeout = 0;
+    server.headersTimeout = 0;
+    server.timeout = 0;
 
     const port = await new Promise<number>((resolve, reject) => {
       server.once('error', reject);
@@ -790,7 +812,7 @@ export class ThinkingEffortGateway {
           let workingBody = parsedJson;
           let modified = false;
 
-          if (this.enabled) {
+          if (this.enabled && !isExplicitReasoningOptOut(workingBody)) {
             const effort = this.resolveEffortForModel(
               typeof parsedJson.model === 'string' ? parsedJson.model : undefined
             );
@@ -928,8 +950,11 @@ export class ThinkingEffortGateway {
         const message = formatNetworkErrorMessage(err);
         res.writeHead(502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message, type: 'thinking_gateway_error' } }));
-      } else if (!res.writableEnded) {
-        res.end();
+      } else if (!res.destroyed && !res.writableEnded) {
+        // Destroy the response socket instead of calling `res.end()` after headers are sent;
+        // sending a clean chunked EOF tricks SSE clients into reporting
+        // "OpenAI stream ended without a terminal event" instead of a transport disconnect.
+        res.destroy(err instanceof Error ? err : undefined);
       }
     } finally {
       res.off('close', onClientClose);

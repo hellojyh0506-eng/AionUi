@@ -352,4 +352,92 @@ describe('ThinkingEffortGateway live loopback HTTP integration', () => {
     expect(receivedBodies.length).toBe(3);
     expect(receivedBodies[2].reasoning_effort).toBe('low');
   });
+
+  it('disables Node HTTP server timeouts and aborts client socket on mid-stream upstream errors', async () => {
+    const failingStreamFetch: typeof fetch = async () => {
+      let sent = false;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+            return;
+          }
+          controller.error(new Error('upstream ECONNRESET'));
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const gateway = new ThinkingEffortGateway({ upstreamFetch: failingStreamFetch });
+    const { port, token } = await gateway.start();
+    cleanups.push(() => gateway.close());
+
+    const internalServer = (gateway as unknown as { server: http.Server }).server;
+    expect(internalServer.requestTimeout).toBe(0);
+    expect(internalServer.headersTimeout).toBe(0);
+    expect(internalServer.timeout).toBe(0);
+
+    const wrappedBase = wrapThinkingGatewayUrl('https://ethantoken.top/v1', port, token);
+    const resp = await fetch(`${wrappedBase}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-6.3-astra', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(resp.status).toBe(200);
+    await expect(resp.text()).rejects.toThrow();
+  });
+
+  it('does not upgrade Autocompact reasoning_effort="none" to user high slider on reasoning-mandatory models', async () => {
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const upstreamServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        receivedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf-8')) as Record<string, unknown>);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    const upstreamPort = await new Promise<number>((resolve) => {
+      upstreamServer.listen(0, '127.0.0.1', () => resolve((upstreamServer.address() as { port: number }).port));
+    });
+    cleanups.push(() => new Promise<void>((resolve) => upstreamServer.close(() => resolve())));
+
+    const gateway = new ThinkingEffortGateway({ upstreamFetch: fetch });
+    await gateway.syncPreferences({ enabled: true, modelLevels: { 'gpt-6.3-astra': 'high' } });
+    const { port, token } = await gateway.start();
+    cleanups.push(() => gateway.close());
+
+    const wrappedBase = wrapThinkingGatewayUrl(`http://127.0.0.1:${upstreamPort}/v1`, port, token);
+
+    // 1. Autocompact explicitly sends reasoning_effort: 'none' -> must clamp to 'low', NOT 'high'
+    const compactResp = await fetch(`${wrappedBase}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gpt-6.3-astra',
+        reasoning_effort: 'none',
+        messages: [{ role: 'user', content: 'summarize conversation' }],
+      }),
+    });
+    expect(compactResp.status).toBe(200);
+    expect(receivedBodies[0].reasoning_effort).toBe('low');
+
+    // 2. Normal user chat omits reasoning_effort -> still inherits user's 'high' slider
+    const chatResp = await fetch(`${wrappedBase}/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gpt-6.3-astra',
+        messages: [{ role: 'user', content: 'solve this problem' }],
+      }),
+    });
+    expect(chatResp.status).toBe(200);
+    expect(receivedBodies[1].reasoning_effort).toBe('high');
+  });
 });
